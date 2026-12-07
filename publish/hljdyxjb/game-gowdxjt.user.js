@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GOW底下尖塔
 // @namespace    http://tampermonkey.net/
-// @version      4.2.30
+// @version      4.3.3
 // @description  GOW底下尖塔火把管理与节点同步工具
 
 // @match        https://solofandy.github.io/*
@@ -49,6 +49,7 @@
     const STORAGE_ROUTE_GUIDANCE_ENABLED = 'gow_route_guidance_enabled';
     const STORAGE_GUARDIAN_CLEANUP_START = 'gow_guardian_cleanup_start';
     const STORAGE_GUARDIAN_CLEANUP_COMPLETED = 'gow_guardian_cleanup_completed';
+    const STORAGE_OPT_ROUTE_ENABLED = 'gow_opt_route_enabled';
 
     let renderTimer = null;
     let syncWatchTimer = null;
@@ -855,7 +856,11 @@
             #underspire-map .cell.gow-nav-branch,
             #underspire-map .cell.gow-nav-start,
             #underspire-map .cell.gow-nav-end,
-            #underspire-map .cell.gow-nav-guardian {
+            #underspire-map .cell.gow-nav-guardian,
+            #underspire-map .cell.gow-opt-route,
+            #underspire-map .cell.gow-opt-start,
+            #underspire-map .cell.gow-opt-target,
+            #underspire-map .cell.gow-opt-portal {
                 position: relative !important;
                 overflow: visible !important;
             }
@@ -870,7 +875,9 @@
                 box-shadow: none !important;
             }
 
-            #underspire-map.gow-nav-clean-native-main .cell-path.main:not(.gow-nav-route-path):not(.gow-nav-branch-path) {
+            /* ⚠️ 排除最优路线（gow-opt-route-path）与分支，否则它们落在 .main 走廊上的那一半
+               会被这条规则刷回灰色 —— 表现就是紫线断成一截一截、深浅不一。 */
+            #underspire-map.gow-nav-clean-native-main .cell-path.main:not(.gow-nav-route-path):not(.gow-nav-branch-path):not(.gow-opt-route-path) {
                 background: var(--gow-neutral-path-color, #929799) !important;
                 box-shadow: none !important;
                 filter: none !important;
@@ -1084,12 +1091,12 @@
     }
 
     function clearRouteNavigation() {
-        document.querySelectorAll('#underspire-map .gow-nav-badge, #underspire-map .gow-nav-marker, #underspire-map .gow-nav-connector, #underspire-map .gow-nav-cost-badge')
+        document.querySelectorAll('#underspire-map .gow-nav-badge, #underspire-map .gow-nav-marker, #underspire-map .gow-nav-connector, #underspire-map .gow-nav-cost-badge, #underspire-map .gow-opt-portal-layer')
             .forEach(node => node.remove());
-        document.querySelectorAll('#underspire-map .cell.gow-nav-route, #underspire-map .cell.gow-nav-branch, #underspire-map .cell.gow-nav-start, #underspire-map .cell.gow-nav-end, #underspire-map .cell.gow-nav-guardian')
-            .forEach(cell => cell.classList.remove('gow-nav-route', 'gow-nav-branch', 'gow-nav-start', 'gow-nav-end', 'gow-nav-guardian'));
-        document.querySelectorAll('#underspire-map .cell-path.gow-nav-route-path, #underspire-map .cell-path.gow-nav-branch-path')
-            .forEach(path => path.classList.remove('gow-nav-route-path', 'gow-nav-branch-path'));
+        document.querySelectorAll('#underspire-map .cell.gow-nav-route, #underspire-map .cell.gow-nav-branch, #underspire-map .cell.gow-nav-start, #underspire-map .cell.gow-nav-end, #underspire-map .cell.gow-nav-guardian, #underspire-map .cell.gow-opt-route, #underspire-map .cell.gow-opt-start, #underspire-map .cell.gow-opt-target, #underspire-map .cell.gow-opt-portal')
+            .forEach(cell => cell.classList.remove('gow-nav-route', 'gow-nav-branch', 'gow-nav-start', 'gow-nav-end', 'gow-nav-guardian', 'gow-opt-route', 'gow-opt-start', 'gow-opt-target', 'gow-opt-portal', 'is-later'));
+        document.querySelectorAll('#underspire-map .cell-path.gow-nav-route-path, #underspire-map .cell-path.gow-nav-branch-path, #underspire-map .cell-path.gow-opt-route-path')
+            .forEach(path => path.classList.remove('gow-nav-route-path', 'gow-nav-branch-path', 'gow-opt-route-path', 'is-later'));
         restoreRouteNavigationTitles();
     }
 
@@ -1694,6 +1701,8 @@
         let cls = 'is-end';
         if (type === 'start') cls = 'is-start';
         if (type === 'guardian') cls = 'is-guardian';
+        if (type === 'opt') cls = 'is-opt';
+        if (type === 'opt-portal') cls = 'is-opt-portal';
         badge.className = `gow-nav-badge ${cls}`;
         badge.textContent = text;
         cell.appendChild(badge);
@@ -1793,16 +1802,16 @@
         return [...near, ...diagonal, ...far];
     }
 
-    function scoreRouteMarkerCandidate(marker, mapRect, obstacles) {
+    function scoreRouteMarkerCandidate(marker, mapRect, obstacles, edgeWeight = 100) {
         const rect = marker.getBoundingClientRect();
         if (!rect.width || !rect.height) return Number.POSITIVE_INFINITY;
 
         let score = 0;
         // 尽量保持在地图范围内。越界给予很高惩罚，但不是绝对禁止，避免极端位置无解。
-        if (rect.left < mapRect.left + 2) score += (mapRect.left + 2 - rect.left) * 100;
-        if (rect.right > mapRect.right - 2) score += (rect.right - (mapRect.right - 2)) * 100;
-        if (rect.top < mapRect.top + 2) score += (mapRect.top + 2 - rect.top) * 100;
-        if (rect.bottom > mapRect.bottom - 2) score += (rect.bottom - (mapRect.bottom - 2)) * 100;
+        if (rect.left < mapRect.left + 2) score += (mapRect.left + 2 - rect.left) * edgeWeight;
+        if (rect.right > mapRect.right - 2) score += (rect.right - (mapRect.right - 2)) * edgeWeight;
+        if (rect.top < mapRect.top + 2) score += (mapRect.top + 2 - rect.top) * edgeWeight;
+        if (rect.bottom > mapRect.bottom - 2) score += (rect.bottom - (mapRect.bottom - 2)) * edgeWeight;
 
         obstacles.forEach(({ rect: obstacleRect, weight }) => {
             const area = getRectOverlapArea(rect, obstacleRect, 2);
@@ -1835,7 +1844,10 @@
         const angle = Math.atan2(dy, dx) * 180 / Math.PI;
 
         const connector = document.createElement('div');
-        connector.className = `gow-nav-connector ${type === 'guardian' ? 'is-guardian' : 'is-end'}`;
+        let connectorClass = 'is-end';
+        if (type === 'guardian') connectorClass = 'is-guardian';
+        if (type === 'opt') connectorClass = 'is-opt';
+        connector.className = `gow-nav-connector ${connectorClass}`;
         connector.style.left = `${startX}px`;
         connector.style.top = `${startY}px`;
         connector.style.width = `${lineLength}px`;
@@ -1856,7 +1868,7 @@
 
         for (const candidate of candidates) {
             applyRouteMarkerCandidate(marker, candidate);
-            const score = scoreRouteMarkerCandidate(marker, mapRect, obstacles);
+            const score = scoreRouteMarkerCandidate(marker, mapRect, obstacles, type === 'opt' ? 600 : 100);
             if (!best || score < best.score) best = { candidate, score };
             // 四周或其它候选一旦找到真正无遮挡的位置，直接使用。
             if (score === 0) {
@@ -1878,7 +1890,10 @@
     function addRouteMarker(cell, text, cost, type = 'end') {
         if (!cell) return;
         const marker = document.createElement('div');
-        marker.className = `gow-nav-marker ${type === 'guardian' ? 'is-guardian' : 'is-end'}`;
+        let markerClass = 'is-end';
+        if (type === 'guardian') markerClass = 'is-guardian';
+        if (type === 'opt') markerClass = 'is-opt';
+        marker.className = `gow-nav-marker ${markerClass}`;
 
         if (cost !== null && cost !== undefined) {
             const costBadge = document.createElement('div');
@@ -1918,9 +1933,9 @@
             // 已经完成的房间再次经过不消耗火把。
             if (item.cell.classList.contains('completed')) continue;
 
-            // “送”类免费房间按网页原有规则不计火把。
+            // “送”免费房间、秘密通道（<>）、火药房间（🔥）都不设战斗，按网页规则不计火把。
             const core = (item.cell.querySelector('.cell-core')?.textContent || '').trim();
-            if (core === '送') continue;
+            if (core === '送' || core === '<>' || core === '🔥') continue;
 
             cost++;
         }
@@ -2079,6 +2094,22 @@
         prepareNativeMainRouteVisual();
         clearRouteNavigation();
 
+        // 最优路线模块开启时，用紫色“最省火把”路线替代网页主线。
+        // 该路线会把秘密通道（传送门）当作 0 火把的跳转边，并遵守牢门钥匙限制。
+        if (isOptRouteEnabled()) {
+            let optimalRoute = null;
+            try {
+                optimalRoute = applyOptimalRouteNavigation();
+            } catch (error) {
+                console.warn('[GOW] 最优路线绘制失败，已回退到网页主线', error);
+            }
+            if (optimalRoute) {
+                localStorage.removeItem(STORAGE_GUARDIAN_CLEANUP_START);
+                localStorage.removeItem(STORAGE_GUARDIAN_CLEANUP_COMPLETED);
+                return optimalRoute;
+            }
+        }
+
         let route = findBestMainRoute();
         if (route) {
             localStorage.removeItem(STORAGE_GUARDIAN_CLEANUP_START);
@@ -2129,6 +2160,798 @@
         setRouteNavigationTitle(route.end.cell, `推荐线路终点；本主线路独立预计需要 ${route.torchCost} 个火把`);
 
         return route;
+    }
+
+    /* ==================================================================
+     * 最优路线模块（4.3.0）
+     * ------------------------------------------------------------------
+     * 目标：给出“最省火把”的走法，并让秘密通道（传送门 <>）参与寻路。
+     * 规则依据（官方 9.0 说明 + 实地数据）：
+     *   1. 秘密通道/神谕/饰品/诅咒矿坑/火药房间都不设战斗，进入不耗火把；
+     *      秘密通道两侧房间互为出口（ExtraRooms.TypeId=1 的 RoomId ↔ Data），可双向使用。
+     *   2. 牢门（gate-<dir>）只有拿到对应钥匙才能通过；钥匙来自同序号的重点房间，
+     *      因此“已完成的重点房间”序号集合 = 已持有钥匙集合。
+     *   3. 已完成的房间再次经过不耗火把，所以起点取“已完成区域中贴边未完成”的格子集合。
+     * ================================================================== */
+
+    const OPT_PORTAL_MARK = '<>';
+    const OPT_FREE_CORES = new Set(['送', OPT_PORTAL_MARK, '🔥']);
+
+    function isOptRouteEnabled() {
+        // 默认开启；只有明确写过 false 才算关闭，避免旧版本用户无感。
+        return localStorage.getItem(STORAGE_OPT_ROUTE_ENABLED) !== 'false';
+    }
+
+    function getOptCoreText(item) {
+        return (item?.cell?.querySelector('.cell-core')?.textContent || '').trim();
+    }
+
+    function getOptItemKey(item) {
+        return getRouteCellKey(item.row, item.col);
+    }
+
+    function getOptBossLabel(item) {
+        const text = getOptCoreText(item).toUpperCase();
+        if (text === 'F') return 999;
+        const num = parseInt(text, 10);
+        return Number.isFinite(num) ? num : null;
+    }
+
+    function getOptItemByNode(items, node) {
+        const row = Math.floor(node / 100);
+        const col = node % 100;
+        return items.find(item => item.row === row && item.col === col) || null;
+    }
+
+    // 传送门（秘密通道）配对：优先读网页自身数据，读不到时退化为“恰好两个 <> 标记”。
+    function detectSecretPassages(items) {
+        const pairs = [];
+        const seen = new Set();
+
+        const pushPair = (a, b) => {
+            if (!a || !b || a === b) return;
+            const pairKey = [getOptItemKey(a), getOptItemKey(b)].sort().join('|');
+            if (seen.has(pairKey)) return;
+            seen.add(pairKey);
+            pairs.push({ a, b });
+        };
+
+        const data = window.$s;
+        const extraRooms = Array.isArray(data?.ExtraRooms) ? data.ExtraRooms : [];
+
+        extraRooms.forEach(room => {
+            if (!room || Number(room.TypeId) !== 1) return;
+            const from = getOptItemByNode(items, Number(room.RoomId));
+            const to = getOptItemByNode(items, Number(room.Data));
+            if (from && to) pushPair(from, to);
+        });
+
+        if (pairs.length) return pairs;
+
+        const domPortals = items.filter(item => getOptCoreText(item) === OPT_PORTAL_MARK);
+        if (domPortals.length === 2) pushPair(domPortals[0], domPortals[1]);
+
+        return pairs;
+    }
+
+    // 牢门信息：门所在的格子、门朝向、对应钥匙序号（格子上的数字就是钥匙序号）。
+    function collectGateInfo(items) {
+        const gates = new Map();
+        let autoIndex = 0;
+
+        items.forEach(item => {
+            if (!item.cell.classList.contains('gate')) return;
+            autoIndex++;
+
+            let dir = '';
+            ['up', 'right', 'down', 'left'].forEach(name => {
+                if (item.cell.classList.contains(`gate-${name}`)) dir = name;
+            });
+            if (!dir) return;
+
+            const num = parseInt(getOptCoreText(item), 10);
+            gates.set(getOptItemKey(item), {
+                dir,
+                index: Number.isFinite(num) ? num : autoIndex
+            });
+        });
+
+        return gates;
+    }
+
+    function collectOptKeystones(items, doneSet) {
+        const keys = new Set();
+        items.forEach(item => {
+            if (!item.cell.classList.contains('boss')) return;
+            if (doneSet && !doneSet.has(getOptItemKey(item))) return;
+            const label = getOptBossLabel(item);
+            if (label !== null) keys.add(label);
+        });
+        return keys;
+    }
+
+    // 进入某格需要几点火把。0 表示不设战斗（已完成 / 送 / 秘密通道 / 火药房间）。
+    function getOptEnterCost(item, doneSet) {
+        if (!item) return 0;
+        if (doneSet && doneSet.has(getOptItemKey(item))) return 0;
+        if (item.cell.classList.contains('completed')) return 0;
+        if (OPT_FREE_CORES.has(getOptCoreText(item))) return 0;
+        return 1;
+    }
+
+    function getOptOppositeDirection(dir) {
+        if (dir === 'up') return 'down';
+        if (dir === 'down') return 'up';
+        if (dir === 'left') return 'right';
+        if (dir === 'right') return 'left';
+        return '';
+    }
+
+    function isOptEdgePassable(from, dir, to, gates, keystones) {
+        const fromGate = gates.get(getOptItemKey(from));
+        if (fromGate && fromGate.dir === dir) return keystones.has(fromGate.index);
+
+        const toGate = gates.get(getOptItemKey(to));
+        if (toGate && toGate.dir === getOptOppositeDirection(dir)) return keystones.has(toGate.index);
+
+        return true;
+    }
+
+    function getOptNeighbors(item, mapByKey, gates, keystones) {
+        const steps = [
+            { dr: -1, dc: 0, name: 'up', opposite: 'down' },
+            { dr: 1, dc: 0, name: 'down', opposite: 'up' },
+            { dr: 0, dc: -1, name: 'left', opposite: 'right' },
+            { dr: 0, dc: 1, name: 'right', opposite: 'left' }
+        ];
+
+        const edges = [];
+        for (const step of steps) {
+            if (!item.cell.classList.contains(step.name)) continue;
+
+            const next = mapByKey.get(getRouteCellKey(item.row + step.dr, item.col + step.dc));
+            if (!next) continue;
+            if (!next.cell.classList.contains(step.opposite)) continue;
+            if (!isOptEdgePassable(item, step.name, next, gates, keystones)) continue;
+
+            edges.push({ item: next, viaPortal: false });
+        }
+        return edges;
+    }
+
+    // 起点集合：已完成的格子中，至少有一侧通往未完成房间的。
+    function getOptFrontier(items, mapByKey, doneSet, gates, keystones) {
+        const frontier = items.filter(item => {
+            if (!doneSet.has(getOptItemKey(item))) return false;
+            return getOptNeighbors(item, mapByKey, gates, keystones)
+                .some(edge => !doneSet.has(getOptItemKey(edge.item)));
+        });
+
+        if (frontier.length) return frontier;
+
+        return items.filter(item => doneSet.has(getOptItemKey(item)));
+    }
+
+    // 钥匙位：重点房间 1~6 各占一位（F 不发钥匙）。
+    // 状态里带“已持有钥匙集合”，寻路就能自己决定要不要绕去打某个 1~6 号，
+    // 而不是像旧实现那样默认“把所有重点房间都串一遍”。
+    function getOptKeyBit(label) {
+        if (!Number.isFinite(label) || label <= 0 || label > 6) return 0;
+        return 1 << (label - 1);
+    }
+
+    function getOptMaskFromKeystones(keystones) {
+        let mask = 0;
+        keystones.forEach(label => {
+            mask |= getOptKeyBit(label);
+        });
+        return mask;
+    }
+
+    function isOptEdgePassableWithMask(from, dir, to, gates, mask) {
+        const fromGate = gates.get(getOptItemKey(from));
+        if (fromGate && fromGate.dir === dir && !(mask & getOptKeyBit(fromGate.index))) return false;
+
+        const toGate = gates.get(getOptItemKey(to));
+        if (toGate && toGate.dir === getOptOppositeDirection(dir) && !(mask & getOptKeyBit(toGate.index))) return false;
+
+        return true;
+    }
+
+    // 带“钥匙状态”的 Dijkstra：状态 = 格子 × 已持有钥匙集合（最多 400 × 64 个状态）。
+    // 关键区别：门挡住时才需要绕去对应的重点房间，能靠传送门绕过去的门就直接跳 —— 这就是“能跳就跳”。
+    // visited 里的房间已被前面几段清过，再次经过按 0 火把计，所以分段累加不会重复收钱。
+    function dijkstraKeyedRoute(startItems, targetKey, ctx) {
+        const { mapByKey, gates, portalMap, usePortals, visited, blockedKeys, mask0, grantAt } = ctx;
+        const dist = new Map();
+        const prev = new Map();
+        const queue = [];
+        const stateId = (key, mask) => `${key}|${mask}`;
+
+        const grant = key => grantAt.get(key) || 0;
+
+        startItems.forEach(item => {
+            const key = getOptItemKey(item);
+            const mask = mask0 | grant(key);
+            const id = stateId(key, mask);
+            if (dist.has(id)) return;
+            dist.set(id, 0);
+            prev.set(id, null);
+            queue.push({ id, key, mask, item, cost: 0 });
+        });
+
+        let bestId = null;
+        let bestCost = Infinity;
+
+        while (queue.length) {
+            let bestIndex = 0;
+            for (let index = 1; index < queue.length; index++) {
+                if (queue[index].cost < queue[bestIndex].cost) bestIndex = index;
+            }
+            const state = queue.splice(bestIndex, 1)[0];
+            if (state.cost > (dist.get(state.id) ?? Infinity)) continue;
+
+            if (state.key === targetKey) {
+                // 边权非负，第一次弹出目标即最优，可以直接收工。
+                bestId = state.id;
+                bestCost = state.cost;
+                break;
+            }
+
+            const edges = [];
+            [
+                { dr: -1, dc: 0, name: 'up', opposite: 'down' },
+                { dr: 1, dc: 0, name: 'down', opposite: 'up' },
+                { dr: 0, dc: -1, name: 'left', opposite: 'right' },
+                { dr: 0, dc: 1, name: 'right', opposite: 'left' }
+            ].forEach(step => {
+                if (!state.item.cell.classList.contains(step.name)) return;
+                const next = mapByKey.get(getRouteCellKey(state.item.row + step.dr, state.item.col + step.dc));
+                if (!next) return;
+                if (!next.cell.classList.contains(step.opposite)) return;
+                if (!isOptEdgePassableWithMask(state.item, step.name, next, gates, state.mask)) return;
+                edges.push({ item: next, viaPortal: false });
+            });
+
+            if (usePortals) {
+                const mate = portalMap.get(state.key);
+                if (mate) edges.push({ item: mate, viaPortal: true });
+            }
+
+            edges.forEach(edge => {
+                const nextKey = getOptItemKey(edge.item);
+                if (nextKey === state.key) return;
+                // 终局房间不能当“路过”用（F 打完这局就结束了），所以后面的站先屏蔽掉。
+                if (blockedKeys.has(nextKey)) return;
+
+                const nextMask = state.mask | grant(nextKey);
+                const nextCost = state.cost + getOptEnterCost(edge.item, visited);
+                const id = stateId(nextKey, nextMask);
+                if (nextCost >= (dist.get(id) ?? Infinity)) return;
+
+                dist.set(id, nextCost);
+                prev.set(id, { from: state.id, viaPortal: !!edge.viaPortal });
+                queue.push({ id, key: nextKey, mask: nextMask, item: edge.item, cost: nextCost });
+            });
+        }
+
+        if (!bestId) return null;
+
+        const path = [];
+        const jumps = [];
+        let cursor = bestId;
+        while (cursor) {
+            const key = cursor.split('|')[0];
+            const item = mapByKey.get(key);
+            if (item) path.push(item);
+
+            const step = prev.get(cursor);
+            if (step?.viaPortal) jumps.push({ fromKey: step.from.split('|')[0], toKey: key });
+            cursor = step ? step.from : null;
+        }
+        path.reverse();
+        jumps.reverse();
+
+        // 用“去重后的新房间数”复核火把数：路径折返时同一间只算一次，
+        // 前面几段清过的房间也不再重复计费。
+        const countedKeys = new Set();
+        path.slice(1).forEach(item => {
+            const key = getOptItemKey(item);
+            if (countedKeys.has(key)) return;
+            if (getOptEnterCost(item, visited) <= 0) return;
+            countedKeys.add(key);
+        });
+
+        const keysEarned = [];
+        path.forEach(item => {
+            const bit = grant(getOptItemKey(item));
+            if (bit && !(mask0 & bit)) {
+                const label = getOptBossLabel(item);
+                if (label !== null && !keysEarned.includes(label)) keysEarned.push(label);
+            }
+        });
+
+        return {
+            targetKey,
+            path,
+            jumps,
+            steps: Math.max(0, path.length - 1),
+            cost: countedKeys.size,
+            mask: Number(bestId.split('|')[1]),
+            keysEarned
+        };
+    }
+
+    function getOptPlanSignature(items) {
+        const completedCount = items.filter(item => item.cell.classList.contains('completed')).length;
+        const bossSignature = items
+            .filter(item => item.cell.classList.contains('boss'))
+            .map(item => `${getOptItemKey(item)}:${getOptCoreText(item)}:${item.cell.classList.contains('completed') ? 1 : 0}`)
+            .sort()
+            .join(',');
+        const portalSignature = items
+            .filter(item => getOptCoreText(item) === OPT_PORTAL_MARK)
+            .map(item => getOptItemKey(item))
+            .sort()
+            .join(',');
+
+        return `${items.length}|${completedCount}|${bossSignature}|${portalSignature}`;
+    }
+
+    let optPlanCache = { signature: '', plan: null };
+
+    // 计算“下一目标一段 + 全程关键房间”的完整方案。
+    function computeOptimalPlan() {
+        const { items, mapByKey } = buildRouteMap();
+        if (!items.length) return null;
+
+        const signature = getOptPlanSignature(items);
+        if (optPlanCache.signature === signature && optPlanCache.plan !== undefined) {
+            return optPlanCache.plan;
+        }
+
+        const gates = collectGateInfo(items);
+        const portals = detectSecretPassages(items);
+        const portalMap = new Map();
+        portals.forEach(pair => {
+            portalMap.set(getOptItemKey(pair.a), pair.b);
+            portalMap.set(getOptItemKey(pair.b), pair.a);
+        });
+
+        const doneSet = new Set(
+            items.filter(item => item.cell.classList.contains('completed')).map(getOptItemKey)
+        );
+        const keystones = collectOptKeystones(items, doneSet);
+
+        const bosses = items.filter(item => item.cell.classList.contains('boss'));
+        const pendingBosses = bosses
+            .filter(item => !doneSet.has(getOptItemKey(item)))
+            .sort((a, b) => getBossOrder(a.cell) - getBossOrder(b.cell));
+
+        // 只有 6 号和 F 是“必须到达”的终点；1~5 号只是钥匙供应站，
+        // 哪道门真的挡住路才会绕过去，否则一律跳过。
+        const endgameTargets = pendingBosses.filter(item => {
+            const label = getOptBossLabel(item);
+            return label === 6 || label === 999;
+        });
+        const hasEndgame = bosses.some(item => {
+            const label = getOptBossLabel(item);
+            return label === 6 || label === 999;
+        });
+        const targets = hasEndgame ? endgameTargets : pendingBosses;
+
+        const legs = [];
+        let totalCost = 0;
+        let blockedBoss = null;
+
+        // 尚未完成的 1~6 号 → 进入即获得对应钥匙。
+        const grantAt = new Map();
+        bosses.forEach(item => {
+            const key = getOptItemKey(item);
+            if (doneSet.has(key)) return;
+            const bit = getOptKeyBit(getOptBossLabel(item));
+            if (!bit) return;
+            grantAt.set(key, bit);
+        });
+
+        // 已完成的重点房间视同已持有钥匙。
+        const visited = new Set(doneSet);
+        let mask = getOptMaskFromKeystones(keystones);
+
+        for (let index = 0; index < targets.length; index++) {
+            const boss = targets[index];
+            const blockedKeys = new Set(targets.slice(index + 1).map(getOptItemKey));
+
+            // 第一段从“已完成区域贴边处”出发（走廊里折回不花火把）；
+            // 之后每一段都从上一站所在房间出发，保证整条线路是连续的，而不是各算各的。
+            const previousLeg = legs[legs.length - 1] || null;
+            const starts = previousLeg
+                ? [previousLeg.path[previousLeg.path.length - 1]]
+                : getOptFrontier(items, mapByKey, doneSet, gates, keystones);
+            if (!starts.length) break;
+
+            const baseCtx = { mapByKey, gates, portalMap, visited, blockedKeys, mask0: mask, grantAt };
+
+            const best = dijkstraKeyedRoute(starts, getOptItemKey(boss), { ...baseCtx, usePortals: true });
+            if (!best) {
+                blockedBoss = boss;
+                break;
+            }
+            const plain = dijkstraKeyedRoute(starts, getOptItemKey(boss), { ...baseCtx, usePortals: false });
+
+            totalCost += best.cost;
+            mask = best.mask;
+
+            legs.push({
+                boss,
+                path: best.path,
+                cost: best.cost,
+                steps: best.steps,
+                jumps: best.jumps,
+                plainCost: plain ? plain.cost : null,
+                plainSteps: plain ? plain.steps : null,
+                cumulative: totalCost,
+                keysEarned: best.keysEarned
+            });
+
+            best.path.forEach(item => visited.add(getOptItemKey(item)));
+            visited.add(getOptItemKey(boss));
+        }
+
+        // 线路上顺路（被迫）打掉的重点房间，以及真正被跳过的。
+        const visitedBossLabels = new Set();
+        legs.forEach(leg => {
+            leg.path.forEach(item => {
+                if (!item.cell.classList.contains('boss')) return;
+                const label = getOptBossLabel(item);
+                if (label !== null) visitedBossLabels.add(label);
+            });
+        });
+        const skippedBosses = pendingBosses.filter(item => {
+            const label = getOptBossLabel(item);
+            return label !== null && !visitedBossLabels.has(label) && !targets.includes(item);
+        });
+
+        const first = legs[0] || null;
+        const journeyJumps = legs.reduce((sum, leg) => sum + leg.jumps.length, 0);
+        const journeySteps = legs.reduce((sum, leg) => sum + leg.steps, 0);
+
+        const plan = {
+            items,
+            mapByKey,
+            portals,
+            pendingBosses,
+            legs,
+            totalCost,
+            journeyJumps,
+            journeySteps,
+            skippedBosses,
+            blockedLabel: blockedBoss
+                ? (getOptBossLabel(blockedBoss) === 999 ? 'F' : String(getOptBossLabel(blockedBoss)))
+                : '',
+            mode: first ? 'boss' : (targets.length ? 'blocked' : 'none'),
+            target: first ? first.boss : null,
+            targetLabel: first ? (getOptBossLabel(first.boss) === 999 ? 'F' : String(getOptBossLabel(first.boss))) : '',
+            path: first ? first.path : [],
+            cost: first ? first.cost : 0,
+            steps: first ? first.steps : 0,
+            jumps: first ? first.jumps : [],
+            plainCost: first ? first.plainCost : null,
+            plainSteps: first ? first.plainSteps : null
+        };
+
+        optPlanCache = { signature, plan };
+        return plan;
+    }
+
+    function ensureOptimalRouteStyles() {
+        if (document.querySelector('#gow-opt-route-styles')) return;
+
+        const style = document.createElement('style');
+        style.id = 'gow-opt-route-styles';
+        style.textContent = `
+            #underspire-map .cell.gow-opt-route {
+                z-index: 4;
+            }
+
+            /* 全线路统一一种紫色、一种粗细：
+               旧版给格子套 4px 内阴影 + 12px 外发光，再叠加 cell-path 的双层阴影，
+               相邻格子的光晕会糊成一片，深浅不一看起来就很脏。这里只留细描边 + 小光晕。 */
+            #underspire-map .cell.gow-opt-route .cell-core {
+                box-shadow: inset 0 0 0 2px rgba(124, 58, 237, 0.95) !important;
+                border-radius: 6px;
+                filter: none;
+            }
+
+            #underspire-map .cell-path.gow-opt-route-path {
+                background: #7c3aed !important;
+                /* 原生通道只有 4.9px 宽，紫线压上去比灰色走廊还细，看着“粗细不均匀”。
+                   用 1px 同色外扩把实际线宽拉到 ~7px，同时把格与格的接缝盖住。 */
+                box-shadow: 0 0 0 1px #7c3aed, 0 0 5px 1px rgba(124, 58, 237, 0.30) !important;
+                opacity: 1 !important;
+                filter: none;
+            }
+
+            #underspire-buy-plan .gow-progress-note.is-opt-mode {
+                color: #5b21b6;
+                font-weight: 600;
+            }
+
+            #underspire-map .cell.gow-opt-start {
+                z-index: 8;
+            }
+
+            #underspire-map .cell.gow-opt-start .cell-core {
+                box-shadow:
+                    inset 0 0 0 3px rgba(37, 112, 181, 1),
+                    0 0 8px 2px rgba(37, 112, 181, 0.45) !important;
+                filter: none;
+            }
+
+            #underspire-map .cell.gow-opt-target {
+                z-index: 8;
+            }
+
+            #underspire-map .cell.gow-opt-target .cell-core {
+                box-shadow:
+                    inset 0 0 0 3px rgba(76, 29, 149, 1),
+                    0 0 8px 2px rgba(76, 29, 149, 0.45) !important;
+                filter: none;
+            }
+
+            #underspire-map .cell.gow-opt-portal {
+                z-index: 6;
+            }
+
+            /* 传送门保持一闪一闪，但幅度收小，别在整条紫线里抢视线。 */
+            #underspire-map .cell.gow-opt-portal .cell-core {
+                box-shadow:
+                    inset 0 0 0 2px rgba(6, 182, 212, 0.88),
+                    0 0 6px 2px rgba(6, 182, 212, 0.30) !important;
+                animation: gow-opt-portal-pulse 2.4s ease-in-out infinite;
+            }
+
+            @keyframes gow-opt-portal-pulse {
+                0%, 100% { filter: brightness(1); }
+                50% { filter: brightness(1.38) saturate(1.2); }
+            }
+
+            #underspire-map .gow-opt-portal-layer {
+                position: absolute;
+                left: 0;
+                top: 0;
+                z-index: 24;
+                pointer-events: none;
+            }
+
+            #underspire-map .gow-opt-portal-layer svg {
+                position: absolute;
+                left: 0;
+                top: 0;
+                overflow: visible;
+            }
+
+            #underspire-map .gow-opt-portal-layer line {
+                stroke: rgba(6, 182, 212, 0.55);
+                stroke-width: 2.5;
+                stroke-dasharray: 8 6;
+                stroke-linecap: round;
+            }
+
+            #underspire-map .gow-opt-portal-layer line.is-used {
+                stroke: rgba(6, 182, 212, 0.98);
+                stroke-width: 3.5;
+            }
+
+            #underspire-map .gow-nav-badge.is-opt {
+                left: 50%;
+                top: 50%;
+                transform: translate(-50%, -50%);
+                min-width: 30px;
+                padding: 3px 6px;
+                font-size: 12px;
+                border-width: 1px;
+                background: rgba(109, 40, 217, 0.96);
+            }
+
+            #underspire-map .gow-nav-badge.is-opt-portal {
+                left: 50%;
+                top: 50%;
+                transform: translate(-50%, -50%);
+                min-width: 26px;
+                padding: 2px 5px;
+                font-size: 11px;
+                border-width: 1px;
+                background: rgba(6, 182, 212, 0.95);
+                text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+            }
+
+            #underspire-map .gow-nav-marker.is-opt .gow-nav-marker-label {
+                background: #6d28d9;
+                border-color: rgba(245, 243, 255, 1);
+            }
+
+            #underspire-map .gow-nav-marker.is-opt .gow-nav-marker-cost {
+                background: #2e1065;
+                color: #f5f3ff;
+                border-color: rgba(245, 243, 255, 1);
+            }
+
+            #underspire-map .gow-nav-connector.is-opt {
+                color: rgba(109, 40, 217, 0.92);
+            }
+
+        `;
+        document.head.appendChild(style);
+    }
+
+    // 整条线路只用一种紫色、一种粗细：分段深浅会让同一段走廊看着“颜色不均匀”。
+    // 站次由每站的 🔥累计/序号 标签表达，不靠明暗区分。
+    function highlightOptimalPath(path) {
+        path.forEach(item => {
+            item.cell.classList.add('gow-opt-route');
+        });
+
+        for (let index = 0; index < path.length - 1; index++) {
+            const current = path[index];
+            const next = path[index + 1];
+            const direction = getRouteDirection(current, next);
+            // 传送门跳转不是四邻接，这里不画格内线段，改由虚线层表示。
+            if (!direction) continue;
+
+            const applySegment = node => {
+                if (!node) return;
+                node.classList.add('gow-opt-route-path');
+            };
+
+            applySegment(current.cell.querySelector(`.cell-path.${direction.name}`));
+            applySegment(next.cell.querySelector(`.cell-path.${direction.opposite}`));
+        }
+    }
+
+    function drawOptimalPortalLinks(plan) {
+        const map = document.querySelector('#underspire-map');
+        if (!map) return;
+
+        let layer = map.querySelector('.gow-opt-portal-layer');
+        if (!layer) {
+            layer = document.createElement('div');
+            layer.className = 'gow-opt-portal-layer';
+            map.appendChild(layer);
+        }
+        layer.innerHTML = '';
+
+        const pairs = Array.isArray(plan?.portals) && plan.portals.length
+            ? plan.portals
+            : detectSecretPassages(buildRouteMap().items);
+        if (!pairs.length) {
+            layer.remove();
+            return;
+        }
+
+        const width = map.offsetWidth;
+        const height = map.offsetHeight;
+        layer.style.width = `${width}px`;
+        layer.style.height = `${height}px`;
+
+        const usedKeys = new Set();
+        (plan?.jumps || []).forEach(jump => {
+            usedKeys.add(`${jump.fromKey}|${jump.toKey}`);
+            usedKeys.add(`${jump.toKey}|${jump.fromKey}`);
+        });
+
+        pairs.forEach(pair => {
+            const a = pair.a.cell;
+            const b = pair.b.cell;
+            const used = usedKeys.has(`${getOptItemKey(pair.a)}|${getOptItemKey(pair.b)}`);
+
+            const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            svg.setAttribute('width', String(width));
+            svg.setAttribute('height', String(height));
+
+            const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+            line.setAttribute('x1', String(a.offsetLeft + a.offsetWidth / 2));
+            line.setAttribute('y1', String(a.offsetTop + a.offsetHeight / 2));
+            line.setAttribute('x2', String(b.offsetLeft + b.offsetWidth / 2));
+            line.setAttribute('y2', String(b.offsetTop + b.offsetHeight / 2));
+            if (used) line.setAttribute('class', 'is-used');
+
+            svg.appendChild(line);
+            layer.appendChild(svg);
+
+            pair.a.cell.classList.add('gow-opt-portal');
+            pair.b.cell.classList.add('gow-opt-portal');
+            addRouteBadge(pair.a.cell, used ? '跳' : '传', 'opt-portal');
+            addRouteBadge(pair.b.cell, used ? '跳' : '传', 'opt-portal');
+        });
+    }
+
+    // 最优路线：把剩余目标房间（6 / F）串成一条整体线路，
+    // 每一站标出“累计到这里的火把数”，传送门用虚线连接。
+    function applyOptimalRouteNavigation() {
+        const plan = getOptimalPlan();
+        if (!plan || plan.mode !== 'boss' || !plan.legs.length) return null;
+        if (!plan.path || plan.path.length < 2) return null;
+
+        ensureOptimalRouteStyles();
+
+        plan.legs.forEach(leg => {
+            highlightOptimalPath(leg.path);
+        });
+
+        const journeyJumps = plan.legs.reduce((list, leg) => list.concat(leg.jumps), []);
+        drawOptimalPortalLinks({ ...plan, jumps: journeyJumps });
+
+        const firstLeg = plan.legs[0];
+        const startItem = firstLeg.path[0];
+
+        startItem.cell.classList.add('gow-opt-start');
+        addRouteBadge(startItem.cell, '起', 'opt');
+        setRouteNavigationTitle(
+            startItem.cell,
+            `最优路线起点：全程 ${plan.legs.length} 站，约 ${plan.totalCost} 个火把`
+        );
+
+        plan.legs.forEach((leg, index) => {
+            const target = leg.path[leg.path.length - 1];
+            target.cell.classList.add('gow-opt-target');
+            addRouteMarker(target.cell, `${index + 1}`, leg.cumulative, 'opt');
+            setRouteNavigationTitle(
+                target.cell,
+                `第 ${index + 1} 站（重点房间）：累计约 ${leg.cumulative} 个火把；本段 ${leg.cost} 个、${leg.steps} 步`
+            );
+        });
+
+        // 守卫房间不计入最优模式：既不画支线，也不标消耗（要打守卫时关掉本模式即可，
+        // 常规模式与「重点房间已完成」后的守卫清理模式都保留原样）。
+        return {
+            start: startItem,
+            end: firstLeg.path[firstLeg.path.length - 1],
+            path: firstLeg.path,
+            distance: firstLeg.steps,
+            torchCost: firstLeg.cost,
+            items: plan.items,
+            mapByKey: plan.mapByKey,
+            guardianBranches: [],
+            guardians: []
+        };
+    }
+
+    function setOptRouteEnabled(enabled) {
+        localStorage.setItem(STORAGE_OPT_ROUTE_ENABLED, enabled ? 'true' : 'false');
+        updateOptimalRouteButton();
+
+        if (isRouteGuidanceEnabled()) {
+            applyRouteNavigation();
+        } else {
+            clearRouteNavigation();
+        }
+
+        // 购买建议与“当前需求”也要跟着模式切换重算。
+        const infoPanel = document.querySelector('#underspire-info');
+        if (infoPanel) updatePurchasePlan(infoPanel);
+    }
+
+    function updateOptimalRouteButton() {
+        const button = document.querySelector('#gow-opt-route-btn');
+        if (!button) return;
+        const enabled = isOptRouteEnabled();
+        button.classList.toggle('is-active', enabled);
+        button.textContent = enabled ? '最优开启' : '最优关闭';
+        button.title = enabled
+            ? '当前用紫色显示最省火把的路线；点击恢复网页主线'
+            : '点击用最优路线（含秘密通道跳转）替代网页主线';
+        button.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    }
+
+    function getOptimalPlan() {
+        // 最优路线只是增强功能：任何异常都不能把原有的火把管理面板带崩。
+        try {
+            return computeOptimalPlan();
+        } catch (error) {
+            console.warn('[GOW] 最优路线计算失败', error);
+            return null;
+        }
     }
 
     function stopInitialRouteWatch() {
@@ -2409,6 +3232,7 @@
                     <div class="gow-plugin-detail-line">• 周一15点完整更新：旧周期火把失效，重新开始计算本周火把</div>
                     <div class="gow-plugin-detail-line">• 点击网页同步后自动校准完成节点，无需手动调整</div>
                     <div class="gow-plugin-detail-line">• 主线智能导航：重点房间按照数字顺序推进，F房间默认最后处理</div>
+                    <div class="gow-plugin-detail-line">• 最优路线：按“最省火把”找路，自动绕开无关房间，并把秘密通道（传送门）计入为 0 火把跳转</div>
                     <div class="gow-plugin-detail-line">• 路线火把独立计算：主线、守卫、目标房间分别计算实际消耗，不互相抵扣</div>
                     <div class="gow-plugin-detail-line">• 顺路守卫提示：自动标记距离主路线较近的守卫房间，方便规划路线</div>
                     <div class="gow-plugin-detail-line">• 主线完成后进入守卫清理模式，为所有未处理守卫显示独立耗费与路线</div>
@@ -3571,7 +4395,13 @@
         setupSyncButtonHook();
 
         const plan = ensurePlan(infoPanel);
-        const totalNeed = parseTotalNeed(infoPanel);
+        const pageTotalNeed = parseTotalNeed(infoPanel);
+
+        // 最优路线模式：用“整条剩余线路”的火把数替代网页的“全走”估算；
+        // 关闭该模式时完全回到原有算法（网页 共计约），两条路互不干扰。
+        const optimalPlan = isOptRouteEnabled() ? getOptimalPlan() : null;
+        const optimalNeed = optimalPlan && optimalPlan.mode === 'boss' ? optimalPlan.totalCost : null;
+        const totalNeed = optimalNeed !== null ? optimalNeed : pageTotalNeed;
 
         if (totalNeed === null) {
             const waitingSignature = 'waiting';
@@ -3671,12 +4501,21 @@
             : `结果：按当前购买上限仍缺 ${stillShort} 火把，需调整路线或增加其他来源`;
 
         const progressNoteClass = isSafe ? '' : ' is-danger';
+        // 面板里这块提示的紫色样式挂在最优路线样式表上，先确保它已注入
+        // （最优路线画不出来时不会走绘制流程，否则这里会退化成普通灰字）。
+        if (optimalNeed !== null) ensureOptimalRouteStyles();
+        const modeNoteHtml = optimalNeed !== null
+            ? `<div class="gow-progress-note is-opt-mode">当前按最优路线计算：剩余关键房间约需 ${optimalNeed} 个火把${
+                pageTotalNeed !== null ? `（网页全走约 ${pageTotalNeed} 个）` : ''
+            }</div>`
+            : '';
         const warningHtml = !isSafe
             ? `<div class="gow-warning">红色段表示：当前火把 + 免费补给 + 预计购买后仍未覆盖的火把缺口。</div>`
             : '';
 
         const planSignature = [
             totalNeed,
+            optimalNeed === null ? 'page' : optimalNeed,
             completedCount,
             weeklyTotal,
             currentTorch,
@@ -3741,6 +4580,7 @@
                         </div>
                     </div>
 
+                    ${modeNoteHtml}
                     <div class="gow-progress-note${progressNoteClass}">
                         ${coverageText}
                     </div>
@@ -4022,6 +4862,7 @@
             widget.innerHTML = `
                 <div class="gow-map-float-label">地图调整</div>
                 <button id="gow-map-guidance-btn" class="gow-map-float-btn" type="button">指引开启</button>
+                <button id="gow-opt-route-btn" class="gow-map-float-btn" type="button">最优开启</button>
                 <button id="gow-map-unlock-btn" class="gow-map-float-btn" type="button">解锁地图</button>
                 <button id="gow-map-reset-btn" class="gow-map-float-btn" type="button">重置地图</button>
             `;
@@ -4032,6 +4873,8 @@
                 if (!(target instanceof HTMLElement)) return;
                 if (target.id === 'gow-map-guidance-btn') {
                     setRouteGuidanceEnabled(!isRouteGuidanceEnabled());
+                } else if (target.id === 'gow-opt-route-btn') {
+                    setOptRouteEnabled(!isOptRouteEnabled());
                 } else if (target.id === 'gow-map-unlock-btn') {
                     localStorage.setItem(STORAGE_MAP_UNLOCKED, isMapUnlocked() ? 'false' : 'true');
                     applyMapInteractionState();
@@ -4081,6 +4924,7 @@
         }
         applyMapInteractionState();
         updateRouteGuidanceButton();
+        updateOptimalRouteButton();
         return widget;
     }
 
