@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         发票-1.1全局页面
 // @namespace    https://tampermonkey.net/
-// @version      6.55
+// @version      6.57
 // @description  发票全局页面：优化SOA发票页面的表格布局，全局指的是通过左上角订单中心-订单开票进入的开票页面，需要自行手动维护对应的单位名称才可以正常显示。请在代码内搜索“文案替换表”自行配置。
 
 // @match        https://checkup-soa3.health-100.cn/*
@@ -32,6 +32,49 @@
   const SCRIPT_VERSION =
     (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "";
   const withVersion = (text) => (SCRIPT_VERSION ? `${text}｜v${SCRIPT_VERSION}` : text);
+
+  /* ---- 设计令牌（2026-12-12 引入）------------------------------------------
+     以前每个模块各自写字面量：圆角 2/3/4/5/6/7/8/10px 共 8 档、字号 10~20px
+     共 9 档、蓝紫 16 种、阴影 9 种 —— 一眼能看出是几个模块各长各的。
+     现在收成一套，自建 UI 只引变量，不再散写色值 / 圆角。
+     ⚠️ 1.2 订单页有一份**逐字相同**的副本，改这里必须同步改那边（改完 diff 校验）。
+     ⚠️ 减动效只把 --tm-dur 压到 1ms，位移类动画另由各块自己的
+        @media (prefers-reduced-motion: reduce) 关掉 —— 光压时长会留下一次「瞬移」。 */
+  const TM_TOKENS = `
+    :root {
+      --tm-blue: #237ffe;
+      --tm-blue-dark: #0d5fd6;
+      --tm-blue-weak: #f4f8ff;
+      --tm-blue-line: #adc6ff;
+
+      --tm-text-1: #1f2937;
+      --tm-text-2: #4b5563;
+      --tm-text-3: #6b7280;
+      --tm-line: #eef1f5;
+      --tm-line-2: #e3e8ef;
+
+      --tm-r-ctl: 6px;
+      --tm-r-card: 10px;
+      --tm-r-panel: 14px;
+      --tm-r-pill: 999px;
+
+      --tm-fs-xs: 11px;
+      --tm-fs-sm: 12px;
+      --tm-fs-md: 13px;
+      --tm-fs-lg: 16px;
+
+      --tm-shadow-panel: 0 24px 64px rgba(15, 23, 42, .24);
+      --tm-shadow-card: 0 12px 32px rgba(15, 23, 42, .16);
+      --tm-shadow-pop: 0 6px 18px rgba(15, 23, 42, .14);
+
+      --tm-ease: cubic-bezier(.22, .61, .36, 1);
+      --tm-dur: 180ms;
+      --tm-scrim: rgba(15, 23, 42, .38);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      :root { --tm-dur: 1ms; }
+    }
+  `;
 
   /******************** 0) 路由范围 ********************/
   const TARGET_HASH_PREFIX = "#/merge-order-invoice";
@@ -1410,13 +1453,13 @@
         position: absolute;
         top: 2px;
         right: 3px;
-        padding: 0 4px;
-        font-size: 10px;
-        line-height: 13px;
+        padding: 0 5px;
+        font-size: 11px;
+        line-height: 15px;
         color: #fff;
         background: var(--tm-dup-line);
-        border-radius: 7px;
-        opacity: 0.85;
+        border-radius: 999px;
+        opacity: 0.9;
         pointer-events: none;
         user-select: none;
       }
@@ -1599,7 +1642,7 @@
         height: 20px;
         padding: 0 8px;
         border: 0;
-        border-radius: 4px;
+        border-radius: 6px;
         background: #237ffe;
         color: #fff;
         font-size: 11px;
@@ -1609,10 +1652,16 @@
         cursor: pointer;
         vertical-align: middle;
         white-space: nowrap;
+        transition: background .15s ease, transform .1s ease;
       }
       ${scope} .tm-batch-head-btn:hover {
         background: #1a6fe0;
         color: #fff;
+      }
+      ${scope} .tm-batch-head-btn:active { transform: scale(.97); }
+      ${scope} .tm-batch-head-btn:focus-visible {
+        outline: 2px solid #237ffe;
+        outline-offset: 2px;
       }
       ${scope} .tm-batch-head-btn.is-busy {
         background: #ff4d4f;
@@ -1627,7 +1676,7 @@
         height: 20px;
         padding: 0 8px;
         border: 1px solid #237ffe;
-        border-radius: 4px;
+        border-radius: 6px;
         background: #fff;
         color: #237ffe;
         font-size: 11px;
@@ -1967,7 +2016,14 @@
 
   function closeSettingsPanel() {
     const panel = document.getElementById(SETTINGS_PANEL_ID);
-    if (panel) panel.style.display = "none";
+    if (!panel || panel.style.display === "none") return;
+    /* 先撤 is-shown 让遮罩和卡片淡出，display 等动画收尾再关。
+       动画期间再点开是允许的（openSettingsPanel 会 clearTimeout）—— §3 不打锁输入。 */
+    panel.classList.remove("is-shown");
+    clearTimeout(panel.__tmHideTimer);
+    panel.__tmHideTimer = setTimeout(() => {
+      panel.style.display = "none";
+    }, 200);
   }
 
   function createSettingsRow(source, target) {
@@ -2062,72 +2118,119 @@
     const style = document.createElement("style");
     style.id = SETTINGS_PANEL_ID + "-style";
     style.textContent = `
+      ${TM_TOKENS}
       #${SETTINGS_PANEL_ID} {
         position: fixed; inset: 0; z-index: 2147483000; display: none;
-        background: rgba(15,23,42,.35);
-        font: 13px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-        color: #1f2937;
+        background: var(--tm-scrim);
+        font: var(--tm-fs-md)/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+        color: var(--tm-text-1);
+        opacity: 0;
+        transition: opacity var(--tm-dur) var(--tm-ease);
       }
+      #${SETTINGS_PANEL_ID}.is-shown { opacity: 1; }
       #${SETTINGS_PANEL_ID} * { box-sizing: border-box; }
+      /* ⚠️ 这块上的 transform 是拖列排序的「包含块」——position:fixed 的后代以它为准，
+         不能为了动画把它去掉；进场只是把 scale 从 .985 放到 1，translate 始终在。 */
       #${SETTINGS_PANEL_ID} .tm-set-box {
-        position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+        position: absolute; left: 50%; top: 50%;
+        transform: translate(-50%, -50%) scale(.985);
         width: 580px; max-width: 92vw; max-height: 86vh;
         display: flex; flex-direction: column;
-        background: #fff; border-radius: 10px; box-shadow: 0 20px 60px rgba(15,23,42,.28);
+        background: #fff; border-radius: var(--tm-r-panel);
+        box-shadow: var(--tm-shadow-panel);
+        opacity: 0;
+        transition: opacity var(--tm-dur) var(--tm-ease),
+                    transform var(--tm-dur) var(--tm-ease);
+      }
+      #${SETTINGS_PANEL_ID}.is-shown .tm-set-box {
+        transform: translate(-50%, -50%) scale(1);
+        opacity: 1;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #${SETTINGS_PANEL_ID} .tm-set-box,
+        #${SETTINGS_PANEL_ID}.is-shown .tm-set-box {
+          transform: translate(-50%, -50%);
+          transition: opacity var(--tm-dur) linear;
+        }
       }
       #${SETTINGS_PANEL_ID} .tm-set-head {
         display: flex; align-items: center; justify-content: space-between;
-        padding: 13px 18px; border-bottom: 1px solid #f0f0f0;
-        font-size: 15px; font-weight: 600;
+        padding: 14px 18px; border-bottom: 1px solid var(--tm-line);
+        font-size: var(--tm-fs-lg); font-weight: 600; line-height: 1.3;
+        letter-spacing: -.01em;
       }
       #${SETTINGS_PANEL_ID} .tm-set-close {
-        cursor: pointer; color: #9ca3af; font-size: 18px; line-height: 1;
-        padding: 2px 4px; border-radius: 4px;
+        display: inline-flex; align-items: center; justify-content: center;
+        width: 28px; height: 28px; margin-right: -4px; padding: 0;
+        border: 0; background: none; border-radius: var(--tm-r-ctl);
+        cursor: pointer; color: var(--tm-text-3); font-family: inherit; font-size: 18px; line-height: 1;
+        transition: color var(--tm-dur) var(--tm-ease), background var(--tm-dur) var(--tm-ease);
       }
-      #${SETTINGS_PANEL_ID} .tm-set-close:hover { color: #ff4d4f; background: #fff1f0; }
-      #${SETTINGS_PANEL_ID} .tm-set-body { padding: 14px 18px; overflow: auto; }
-      #${SETTINGS_PANEL_ID} h4 { margin: 0 0 2px; font-size: 13px; font-weight: 600; }
-      #${SETTINGS_PANEL_ID} .tm-set-tip { margin: 0 0 10px; color: #9ca3af; font-size: 12px; }
+      #${SETTINGS_PANEL_ID} .tm-set-close:hover { color: #d93a3a; background: #fff1f0; }
+      #${SETTINGS_PANEL_ID} .tm-set-body { padding: 16px 18px 18px; overflow: auto; }
+      #${SETTINGS_PANEL_ID} h4 { margin: 0 0 4px; font-size: var(--tm-fs-md); font-weight: 600; }
+      #${SETTINGS_PANEL_ID} .tm-set-tip {
+        margin: 0 0 10px; color: var(--tm-text-3);
+        font-size: var(--tm-fs-sm); line-height: 1.6;
+      }
       #${SETTINGS_PANEL_ID} .tm-set-section + .tm-set-section {
-        margin-top: 16px; padding-top: 14px; border-top: 1px solid #f5f5f5;
+        margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--tm-line);
       }
-      #${SETTINGS_PANEL_ID} .tm-set-rows { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+      #${SETTINGS_PANEL_ID} .tm-set-rows { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
       #${SETTINGS_PANEL_ID} .tm-set-row { display: flex; align-items: center; gap: 8px; }
       #${SETTINGS_PANEL_ID} .tm-set-input {
-        flex: 1 1 0; min-width: 0; height: 30px; padding: 0 8px;
-        border: 1px solid #d9d9d9; border-radius: 6px;
-        font-size: 13px; color: #1f2937; background: #fff;
+        flex: 1 1 0; min-width: 0; height: 32px; padding: 0 10px;
+        border: 1px solid var(--tm-line-2); border-radius: var(--tm-r-ctl);
+        font-size: var(--tm-fs-md); color: var(--tm-text-1); background: #fff;
+        transition: border-color var(--tm-dur) var(--tm-ease),
+                    box-shadow var(--tm-dur) var(--tm-ease);
       }
       #${SETTINGS_PANEL_ID} .tm-set-input:focus {
-        outline: none; border-color: #237ffe; box-shadow: 0 0 0 2px rgba(35,127,254,.12);
+        outline: none; border-color: var(--tm-blue); box-shadow: 0 0 0 3px rgba(35,127,254,.14);
       }
-      #${SETTINGS_PANEL_ID} .tm-set-arrow { color: #bfbfbf; flex: 0 0 auto; }
+      #${SETTINGS_PANEL_ID} .tm-set-arrow { color: #b9c0cb; flex: 0 0 auto; }
       #${SETTINGS_PANEL_ID} .tm-set-remove {
-        flex: 0 0 auto; width: 26px; height: 26px; border: none; border-radius: 6px;
-        background: #f5f5f5; color: #8c8c8c; font-size: 15px; line-height: 1; cursor: pointer;
+        flex: 0 0 auto; width: 28px; height: 28px; border: none; border-radius: var(--tm-r-ctl);
+        background: #f5f6f8; color: var(--tm-text-3); font-size: 15px; line-height: 1; cursor: pointer;
+        transition: background var(--tm-dur) var(--tm-ease), color var(--tm-dur) var(--tm-ease);
       }
-      #${SETTINGS_PANEL_ID} .tm-set-remove:hover { background: #fff1f0; color: #ff4d4f; }
+      #${SETTINGS_PANEL_ID} .tm-set-remove:hover { background: #fff1f0; color: #d93a3a; }
       #${SETTINGS_PANEL_ID} .tm-set-add,
       #${SETTINGS_PANEL_ID} .tm-set-reset {
-        height: 30px; padding: 0 12px; border: 1px dashed #d9d9d9; border-radius: 6px;
-        background: #fafafa; color: #595959; font-size: 12px; cursor: pointer;
+        height: 32px; padding: 0 12px; border: 1px dashed var(--tm-line-2); border-radius: var(--tm-r-ctl);
+        background: #fafbfc; color: var(--tm-text-2); font-size: var(--tm-fs-sm); cursor: pointer;
+        transition: border-color var(--tm-dur) var(--tm-ease), color var(--tm-dur) var(--tm-ease),
+                    background var(--tm-dur) var(--tm-ease);
       }
-      #${SETTINGS_PANEL_ID} .tm-set-add:hover { border-color: #237ffe; color: #237ffe; background: #f4f8ff; }
-      #${SETTINGS_PANEL_ID} .tm-set-reset:hover { border-color: #ff4d4f; color: #ff4d4f; background: #fff8f7; }
+      #${SETTINGS_PANEL_ID} .tm-set-add:hover { border-color: var(--tm-blue); color: var(--tm-blue); background: var(--tm-blue-weak); }
+      #${SETTINGS_PANEL_ID} .tm-set-reset:hover { border-color: #d93a3a; color: #d93a3a; background: #fff8f7; }
       #${SETTINGS_PANEL_ID} .tm-set-foot {
         display: flex; align-items: center; gap: 8px;
-        padding: 12px 18px; border-top: 1px solid #f0f0f0;
+        padding: 12px 18px; border-top: 1px solid var(--tm-line);
       }
-      #${SETTINGS_PANEL_ID} .tm-set-msg { flex: 1 1 auto; font-size: 12px; color: #16a34a; }
+      #${SETTINGS_PANEL_ID} .tm-set-msg { flex: 1 1 auto; font-size: var(--tm-fs-sm); color: #138a4a; }
       #${SETTINGS_PANEL_ID} .tm-set-btn {
-        height: 32px; padding: 0 16px; border-radius: 6px; border: 1px solid #d9d9d9;
-        background: #fff; color: #1f2937; font-size: 13px; cursor: pointer;
+        height: 32px; padding: 0 16px; border-radius: var(--tm-r-ctl);
+        border: 1px solid var(--tm-line-2);
+        background: #fff; color: var(--tm-text-1); font-size: var(--tm-fs-md); cursor: pointer;
+        transition: border-color var(--tm-dur) var(--tm-ease), color var(--tm-dur) var(--tm-ease),
+                    background var(--tm-dur) var(--tm-ease), transform 100ms var(--tm-ease);
       }
-      #${SETTINGS_PANEL_ID} .tm-set-btn:hover { border-color: #237ffe; color: #237ffe; }
+      #${SETTINGS_PANEL_ID} .tm-set-btn:hover { border-color: var(--tm-blue); color: var(--tm-blue); }
       #${SETTINGS_PANEL_ID} .tm-set-btn.primary {
-        background: #237ffe; border-color: #237ffe; color: #fff;
+        background: var(--tm-blue); border-color: var(--tm-blue); color: #fff;
       }
-      #${SETTINGS_PANEL_ID} .tm-set-btn.primary:hover { background: #1a6fe0; color: #fff; }
+      #${SETTINGS_PANEL_ID} .tm-set-btn.primary:hover { background: var(--tm-blue-dark); border-color: var(--tm-blue-dark); color: #fff; }
+
+      /* 按下反馈：要在「按下」这一帧就出现，不能等 click（§1 Response） */
+      #${SETTINGS_PANEL_ID} button:active { transform: scale(.97); }
+      /* 键盘可达：以前全文件只有 input:focus 一条焦点样式，Tab 走进去看不见焦点 */
+      #${SETTINGS_PANEL_ID} button:focus-visible {
+        outline: 2px solid var(--tm-blue); outline-offset: 2px;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #${SETTINGS_PANEL_ID} button:active { transform: none; }
+      }
 
       /* 列设置：一行 = 拖拽手柄 + 勾选框 + 列名 */
       #${SETTINGS_PANEL_ID} .tm-set-cols {
@@ -2135,19 +2238,20 @@
       }
       #${SETTINGS_PANEL_ID} .tm-set-col {
         display: flex; align-items: center; gap: 8px;
-        padding: 4px 6px; border: 1px solid #f0f0f0; border-radius: 6px; background: #fcfcfd;
+        padding: 5px 6px; border: 1px solid var(--tm-line); border-radius: var(--tm-r-ctl);
+        background: #fcfcfd;
       }
       #${SETTINGS_PANEL_ID} .tm-set-col.is-off { opacity: .45; }
       /* 被按住拖起来的那一行：整行浮在指针下面（position:fixed 由 JS 现算） */
       #${SETTINGS_PANEL_ID} .tm-set-col.is-dragging {
-        background: #fff; border-color: #237ffe; opacity: .97;
-        box-shadow: 0 10px 26px rgba(15,23,42,.20);
+        background: #fff; border-color: var(--tm-blue); opacity: .97;
+        box-shadow: var(--tm-shadow-card);
         pointer-events: none;
       }
       /* 空槽：被拖行走开后原位留一个虚框，其余行就是平滑地往这个槽里退 */
       #${SETTINGS_PANEL_ID} .tm-set-placeholder {
-        flex: 0 0 auto; border: 1px dashed #a9c6ff; border-radius: 6px;
-        background: #f4f8ff;
+        flex: 0 0 auto; border: 1px dashed var(--tm-blue-line); border-radius: var(--tm-r-ctl);
+        background: var(--tm-blue-weak);
       }
       #${SETTINGS_PANEL_ID} .tm-set-cols.is-arranging { cursor: grabbing; }
       #${SETTINGS_PANEL_ID} .tm-set-cols.is-arranging * { cursor: grabbing !important; }
@@ -2160,17 +2264,17 @@
         overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
       }
       #${SETTINGS_PANEL_ID} .tm-set-col-tag {
-        flex: 0 0 auto; padding: 0 5px; border-radius: 3px; font-size: 11px;
-        color: #237ffe; background: #eef4ff;
+        flex: 0 0 auto; padding: 0 6px; border-radius: var(--tm-r-pill); font-size: var(--tm-fs-xs);
+        color: var(--tm-blue); background: var(--tm-blue-weak);
       }
       #${SETTINGS_PANEL_ID} .tm-set-drag {
         flex: 0 0 auto; width: 14px; text-align: center; cursor: grab;
-        color: #c8ccd4; font-size: 13px; line-height: 1; letter-spacing: -2px;
+        color: #c8ccd4; font-size: var(--tm-fs-md); line-height: 1; letter-spacing: -2px;
         user-select: none;
         /* 手柄上不要有浏览器自己的滚动/长按手势，否则手机上拖不动 */
         touch-action: none;
       }
-      #${SETTINGS_PANEL_ID} .tm-set-col:hover .tm-set-drag { color: #8c9aad; }
+      #${SETTINGS_PANEL_ID} .tm-set-col:hover .tm-set-drag { color: #7a8797; }
       #${SETTINGS_PANEL_ID} .tm-set-drag:active { cursor: grabbing; }
     `;
     document.head.appendChild(style);
@@ -2185,10 +2289,12 @@
     head.className = "tm-set-head";
     const title = document.createElement("span");
     title.textContent = SCRIPT_VERSION ? `发票工具设置 · v${SCRIPT_VERSION}` : "发票工具设置";
-    const close = document.createElement("span");
+    const close = document.createElement("button");
+    close.type = "button";
     close.className = "tm-set-close";
     close.textContent = "×";
     close.title = "关闭（Esc）";
+    close.setAttribute("aria-label", "关闭设置");
     close.addEventListener("click", closeSettingsPanel);
     head.append(title, close);
 
@@ -2508,16 +2614,46 @@
     clearDetailBtn.type = "button";
     clearDetailBtn.className = "tm-set-reset";
     clearDetailBtn.textContent = "清空明细缓存";
+
+    /* 清空可撤销（2026-12-12，§16 Agency：失误要能撤回，不是一发就问「确定吗」）。
+       30 天的缓存清掉就得重拉几十次详情接口，误点代价不小；
+       按钮就地变成「撤销」，比弹确认框少一次打断。 */
+    let clearedSnapshot = null;
     clearDetailBtn.addEventListener("click", () => {
+      const msgEl = panel.querySelector(".tm-set-msg");
+
+      if (clearDetailBtn.dataset.undo === "1") {
+        try {
+          if (clearedSnapshot) localStorage.setItem(DETAIL_STORE_KEY, clearedSnapshot);
+        } catch (error) {}
+        clearedSnapshot = null;
+        detailCache.clear();
+        loadDetailStore();
+        clearDetailBtn.dataset.undo = "";
+        clearDetailBtn.textContent = "清空明细缓存";
+        if (msgEl) msgEl.textContent = "已撤销，明细缓存原样恢复";
+        return;
+      }
+
+      try {
+        clearedSnapshot = localStorage.getItem(DETAIL_STORE_KEY);
+      } catch (error) {
+        clearedSnapshot = null;
+      }
       clearDetailStore();
-      clearDetailBtn.textContent = "已清空，刷新后重新拉取";
-      clearDetailBtn.disabled = true;
+      clearDetailBtn.dataset.undo = "1";
+      clearDetailBtn.textContent = "已清空 · 点此撤销";
+      if (msgEl) msgEl.textContent = "已清空，刷新页面会重新拉取";
     });
 
     detailSection.append(detailTitle, detailTip, clearDetailBtn);
     panel.__tmResetDetailBtn = () => {
+      /* 每次打开面板都把按钮复位成「清空」，同时丢掉上一次的撤销备份 ——
+         否则按钮写着「清空」，点下去却走撤销分支（语义错乱）。 */
       clearDetailBtn.textContent = "清空明细缓存";
+      clearDetailBtn.dataset.undo = "";
       clearDetailBtn.disabled = false;
+      clearedSnapshot = null;
     };
 
     // 「列」放在最上面：文案替换有十几行，放后面每次都要滚很久才看得到
@@ -2618,7 +2754,10 @@
     if (typeof panel.__tmResetDetailBtn === "function") panel.__tmResetDetailBtn();
 
     panel.querySelector(".tm-set-msg").textContent = "";
+    clearTimeout(panel.__tmHideTimer);
     panel.style.display = "block";
+    // 必须等到下一帧再加 is-shown：display 由 none 变 block 的同一帧改 opacity 不触发过渡
+    requestAnimationFrame(() => panel.classList.add("is-shown"));
     panel.querySelector(".tm-set-body").scrollTop = 0;
   }
 
@@ -2670,19 +2809,30 @@
     const style = document.createElement("style");
     style.id = UI_BTN_STYLE_ID;
     style.textContent = `
+      ${TM_TOKENS}
       #${UI_BTN_ID} {
         box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center;
         margin: 0; cursor: pointer; white-space: nowrap; user-select: none;
-        background: #eef4ff; border: 1px solid #adc6ff; color: #1d4ed8;
-        transition: background .15s, border-color .15s, color .15s;
+        background: var(--tm-blue-weak); border: 1px solid var(--tm-blue-line);
+        color: #1d4ed8;
+        transition: background var(--tm-dur) var(--tm-ease),
+                    border-color var(--tm-dur) var(--tm-ease),
+                    color var(--tm-dur) var(--tm-ease),
+                    transform 100ms var(--tm-ease);
       }
-      #${UI_BTN_ID}:hover { background: #dfeaff; border-color: #7fa9ff; color: #1a6fe0; }
-      #${UI_BTN_ID}:active { background: #d2e2ff; }
-      /* 兜底：查询栏还没出来时钉在左下角（原来的位置） */
+      #${UI_BTN_ID}:hover { background: #dfeaff; border-color: #7fa9ff; color: var(--tm-blue-dark); }
+      #${UI_BTN_ID}:active { background: #d2e2ff; transform: scale(.97); }
+      #${UI_BTN_ID}:focus-visible { outline: 2px solid var(--tm-blue); outline-offset: 2px; }
+      /* 兜底：查询栏还没出来时钉在左下角。
+         ⚠️ 以前是 top: 850px —— 笔记本 768 高的屏上直接掉到视口外，入口就「消失」了。 */
       #${UI_BTN_ID}.is-floating {
-        position: fixed; left: 40px; top: 850px; z-index: 999999;
-        height: 32px; padding: 0 12px; border-radius: 8px; font-size: 12px;
-        box-shadow: 0 2px 10px rgba(0,0,0,.15);
+        position: fixed; left: 40px; bottom: 40px; z-index: 999999;
+        height: 32px; padding: 0 12px; border-radius: var(--tm-r-ctl);
+        font-size: var(--tm-fs-sm);
+        box-shadow: var(--tm-shadow-card);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #${UI_BTN_ID}:active { transform: none; }
       }
     `;
     document.head.appendChild(style);
@@ -3086,33 +3236,101 @@
         position: "fixed",
         left: "50%",
         bottom: "40px",
-        transform: "translateX(-50%)",
-        zIndex: "9999999",
-        padding: "10px 16px",
-        borderRadius: "8px",
+        transform: "translate(-50%, 6px)",
+        zIndex: "2147483700",
+        display: "none",
+        boxSizing: "border-box",
+        minWidth: "240px",
+        padding: "10px 16px 12px",
+        borderRadius: "10px",
         fontSize: "13px",
         lineHeight: "20px",
         color: "#fff",
-        boxShadow: "0 4px 16px rgba(0,0,0,.18)",
+        boxShadow: "0 8px 24px rgba(15,23,42,.22)",
         pointerEvents: "none",
         maxWidth: "60vw",
+        opacity: "0",
+        transition: "opacity 180ms cubic-bezier(.22,.61,.36,1), transform 180ms cubic-bezier(.22,.61,.36,1)",
+      });
+
+      const label = document.createElement("div");
+      label.className = "tm-tip-text";
+      Object.assign(label.style, {
         whiteSpace: "nowrap",
         overflow: "hidden",
         textOverflow: "ellipsis",
       });
+
+      /* 进度条：只在文案里带「3/40」时出现，调用点一行没改，靠文本自己解析 */
+      const bar = document.createElement("div");
+      bar.className = "tm-tip-bar";
+      Object.assign(bar.style, {
+        display: "none",
+        height: "3px",
+        marginTop: "8px",
+        borderRadius: "999px",
+        background: "rgba(255,255,255,.26)",
+        overflow: "hidden",
+      });
+      const fill = document.createElement("i");
+      Object.assign(fill.style, {
+        display: "block",
+        height: "100%",
+        width: "0%",
+        borderRadius: "999px",
+        background: "#fff",
+        transition: "width 240ms cubic-bezier(.22,.61,.36,1)",
+      });
+      bar.appendChild(fill);
+
+      tip.append(label, bar);
       document.body.appendChild(tip);
     }
 
-    tip.style.background = ok ? "#16a34a" : "#dc2626";
-    tip.textContent = text;
+    /* 三态（2026-12-12）：以前只有成功/失败两色，而「正在取文件 3/40」也传 true
+       ⇒ 用成功绿在表达进度，看的人分不清是慢还是已经成了。 */
+    const state = ok === "progress" ? "progress" : ok ? "ok" : "fail";
+    tip.style.background =
+      state === "progress" ? "#1c2026" : state === "ok" ? "#15803d" : "#b91c1c";
+
+    // 「|| tip」兜底：脚本热更新时页面上可能还挂着旧结构的节点（没有 .tm-tip-text）
+    const labelEl = tip.querySelector(".tm-tip-text") || tip;
+    labelEl.textContent = text;
+
+    const bar = tip.querySelector(".tm-tip-bar");
+    if (bar) {
+      const fill = bar.firstElementChild;
+      const match = state === "progress" ? /(\d+)\s*\/\s*(\d+)/.exec(text) : null;
+      if (match) {
+        const done = Number(match[1]) || 0;
+        const total = Number(match[2]) || 1;
+        bar.style.display = "block";
+        fill.style.width =
+          Math.max(3, Math.min(100, (done / total) * 100)) + "%";
+      } else {
+        bar.style.display = "none";
+      }
+    }
+
+    clearTimeout(tip.__tmHideTimer);
     tip.style.display = "block";
+    // 同帧改 opacity 不触发过渡，等一帧
+    requestAnimationFrame(() => {
+      tip.style.opacity = "1";
+      tip.style.transform = "translate(-50%, 0)";
+    });
 
     if (downloadTipTimer) clearTimeout(downloadTipTimer);
     downloadTipTimer = setTimeout(
       () => {
-        tip.style.display = "none";
+        tip.style.opacity = "0";
+        tip.style.transform = "translate(-50%, 6px)";
+        clearTimeout(tip.__tmHideTimer);
+        tip.__tmHideTimer = setTimeout(() => {
+          tip.style.display = "none";
+        }, 200);
       },
-      holdMs || (ok ? 1600 : 3600)
+      holdMs || (state === "ok" ? 1600 : 3600)
     );
   }
 
@@ -3185,7 +3403,7 @@
     }
 
     if (downloadPending.has(applyCode)) {
-      showDownloadTip("正在获取下载链接，请稍候", false);
+      showDownloadTip("正在获取下载链接，请稍候", "progress");
       return;
     }
     downloadPending.add(applyCode);
@@ -3408,7 +3626,7 @@
 
     batchState = { format, total: targets.length, done: 0, cancelled: false };
     refreshBatchHeadButtons();
-    showDownloadTip("正在取 " + label + " 文件 0/" + targets.length, true, 600000);
+    showDownloadTip("正在取 " + label + " 文件 0/" + targets.length, "progress", 600000);
 
     const picked = []; // { index, unit, name, data }
     const usedNames = new Map();
@@ -3445,7 +3663,7 @@
       refreshBatchHeadButtons();
       showDownloadTip(
         "正在取 " + label + " " + batchState.done + "/" + targets.length,
-        true,
+        "progress",
         600000
       );
     };
@@ -3474,7 +3692,7 @@
 
     // 并发取完的顺序是乱的，按用户勾选的顺序排回去
     picked.sort((left, right) => left.index - right.index);
-    showDownloadTip("正在打包 " + picked.length + " 个文件…", true, 600000);
+    showDownloadTip("正在打包 " + picked.length + " 个文件…", "progress", 600000);
 
     let blob;
     try {
@@ -3532,7 +3750,7 @@
 
     batchState = { format, total: targets.length, done: 0, cancelled: false };
     refreshBatchHeadButtons();
-    showDownloadTip("正在下载 " + label + " 0/" + targets.length, true, 600000);
+    showDownloadTip("正在下载 " + label + " 0/" + targets.length, "progress", 600000);
 
     let ok = 0;
     let skipped = 0;
@@ -3563,7 +3781,7 @@
       refreshBatchHeadButtons();
       showDownloadTip(
         "正在下载 " + label + " " + (index + 1) + "/" + targets.length,
-        true,
+        "progress",
         600000
       );
 
@@ -3619,44 +3837,76 @@
     const style = document.createElement("style");
     style.id = panelId + "-style";
     style.textContent = `
+      ${TM_TOKENS}
       #${panelId} {
         position: fixed; inset: 0; z-index: 2147483000; display: none;
-        background: rgba(15,23,42,.35);
-        font: 13px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-        color: #1f2937;
+        background: var(--tm-scrim);
+        font: var(--tm-fs-md)/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+        color: var(--tm-text-1);
+        opacity: 0;
+        transition: opacity var(--tm-dur) var(--tm-ease);
       }
+      #${panelId}.is-shown { opacity: 1; }
       #${panelId} * { box-sizing: border-box; }
       #${panelId} .tm-batch-box {
-        position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+        position: absolute; left: 50%; top: 50%;
+        transform: translate(-50%, -50%) scale(.985);
         width: 980px; max-width: 94vw; max-height: 84vh;
         display: flex; flex-direction: column;
-        background: #fff; border-radius: 10px; box-shadow: 0 20px 60px rgba(15,23,42,.28);
+        background: #fff; border-radius: var(--tm-r-panel);
+        box-shadow: var(--tm-shadow-panel);
+        opacity: 0;
+        transition: opacity var(--tm-dur) var(--tm-ease),
+                    transform var(--tm-dur) var(--tm-ease);
+      }
+      #${panelId}.is-shown .tm-batch-box {
+        transform: translate(-50%, -50%) scale(1);
+        opacity: 1;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #${panelId} .tm-batch-box,
+        #${panelId}.is-shown .tm-batch-box {
+          transform: translate(-50%, -50%);
+          transition: opacity var(--tm-dur) linear;
+        }
       }
       #${panelId} .tm-batch-head {
         display: flex; align-items: center; justify-content: space-between;
-        padding: 13px 16px; border-bottom: 1px solid #f0f0f0;
-        font-size: 15px; font-weight: 600;
+        padding: 14px 18px; border-bottom: 1px solid var(--tm-line);
+        font-size: var(--tm-fs-lg); font-weight: 600; line-height: 1.3;
+        letter-spacing: -.01em;
       }
       #${panelId} .tm-batch-close {
-        cursor: pointer; color: #9ca3af; font-size: 18px; line-height: 1; padding: 2px 4px;
-        border-radius: 4px;
+        display: inline-flex; align-items: center; justify-content: center;
+        width: 28px; height: 28px; margin-right: -4px; padding: 0;
+        border: 0; background: none; border-radius: var(--tm-r-ctl);
+        cursor: pointer; color: var(--tm-text-3); font-family: inherit; font-size: 18px; line-height: 1;
+        transition: color var(--tm-dur) var(--tm-ease), background var(--tm-dur) var(--tm-ease);
       }
-      #${panelId} .tm-batch-close:hover { color: #ff4d4f; background: #fff1f0; }
-      #${panelId} .tm-batch-formats { display: flex; align-items: center; gap: 8px; padding: 12px 16px 0; }
-      #${panelId} .tm-batch-fmt-label { font-size: 12px; color: #8c8c8c; margin-right: 2px; }
+      #${panelId} .tm-batch-close:hover { color: #d93a3a; background: #fff1f0; }
+      #${panelId} .tm-batch-formats { display: flex; align-items: center; gap: 8px; padding: 14px 18px 0; }
+      #${panelId} .tm-batch-fmt-label { font-size: var(--tm-fs-sm); color: var(--tm-text-3); margin-right: 2px; }
       #${panelId} .tm-batch-fmt {
-        height: 30px; padding: 0 14px; border: 1px solid #d9d9d9; border-radius: 6px;
-        background: #fff; color: #595959; font-size: 13px; cursor: pointer;
+        height: 32px; padding: 0 14px; border: 1px solid var(--tm-line-2);
+        border-radius: var(--tm-r-ctl);
+        background: #fff; color: var(--tm-text-2); font-size: var(--tm-fs-md); cursor: pointer;
+        transition: border-color var(--tm-dur) var(--tm-ease), color var(--tm-dur) var(--tm-ease),
+                    background var(--tm-dur) var(--tm-ease), transform 100ms var(--tm-ease);
       }
-      #${panelId} .tm-batch-fmt:hover { border-color: #237ffe; color: #237ffe; }
+      #${panelId} .tm-batch-fmt:hover { border-color: var(--tm-blue); color: var(--tm-blue); }
+      /* 选中态用实心主色：以前浅蓝底 + 蓝字，和「悬停」几乎分不出来 */
       #${panelId} .tm-batch-fmt.is-active {
-        border-color: #237ffe; color: #237ffe; background: #f4f8ff;
+        border-color: var(--tm-blue); color: #fff; background: var(--tm-blue); font-weight: 500;
       }
+      #${panelId} .tm-batch-fmt.is-active:hover { background: var(--tm-blue-dark); border-color: var(--tm-blue-dark); }
       #${panelId} .tm-batch-bar {
         display: flex; align-items: center; gap: 8px;
-        padding: 10px 16px 8px; font-size: 12px; color: #595959; cursor: pointer;
+        padding: 12px 18px 8px; font-size: var(--tm-fs-sm); color: var(--tm-text-2);
+        cursor: pointer;
       }
-      #${panelId} .tm-batch-count { margin-left: auto; color: #9ca3af; }
+      #${panelId} .tm-batch-count {
+        margin-left: auto; color: var(--tm-text-3); font-variant-numeric: tabular-nums;
+      }
       /* 清单改成「表头 + 8 列网格」（2026-11-03 用户要求）：
          销方公司 / 开票客户 / 税号 / 金额 / 状态 / 创建人+时间 / 来源。
          列宽写死的是「内容定长」的那几列（销方简称、税号、金额、状态、时间、来源），
@@ -3664,7 +3914,8 @@
          min-width 是为了屏幕窄的时候横向滚动，而不是把列挤成一坨。 */
       #${panelId} .tm-batch-list {
         --tm-batch-grid: 20px 96px minmax(0, 1fr) 152px 96px 92px 128px 78px;
-        margin: 0 16px 12px; border: 1px solid #f0f0f0; border-radius: 8px;
+        margin: 0 18px 12px; border: 1px solid var(--tm-line);
+        border-radius: var(--tm-r-card);
         overflow: auto; max-height: 44vh; min-height: 60px;
       }
       #${panelId} .tm-batch-thead,
@@ -3677,48 +3928,57 @@
       }
       #${panelId} .tm-batch-thead {
         position: sticky; top: 0; z-index: 1;
-        height: 30px; background: #fafafa;
-        border-bottom: 1px solid #f0f0f0;
-        color: #8c8c8c; font-size: 12px;
+        height: 32px; background: #fafbfc;
+        border-bottom: 1px solid var(--tm-line-2);
+        color: var(--tm-text-3); font-size: var(--tm-fs-sm);
+        /* 滚动边缘效果：表头压住内容时给一道下投影，比 1px 硬分隔线更像「浮在上面」（§12） */
+        box-shadow: 0 6px 8px -6px rgba(15, 23, 42, .18);
       }
       #${panelId} .tm-batch-thead span {
         min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
       }
       #${panelId} .tm-batch-item {
-        padding-top: 7px; padding-bottom: 7px; cursor: pointer;
-        border-bottom: 1px solid #fafafa;
+        padding-top: 8px; padding-bottom: 8px; cursor: pointer;
+        border-bottom: 1px solid var(--tm-line);
         /* 同一家客户只留左边一条 4px 同色竖线，与表格里的同名标记完全一致
            （2026-10-27 统一）：整行铺淡底会和勾选框的选中态混在一起，清单一长就显花。 */
         border-left-color: var(--tm-group-color, transparent);
+        transition: background var(--tm-dur) var(--tm-ease);
       }
       #${panelId} .tm-batch-item:last-child { border-bottom: none; }
-      #${panelId} .tm-batch-item:hover { background: #fafafa; }
+      #${panelId} .tm-batch-item:hover { background: #fafbfc; }
+      /* ★ 勾选态（2026-12-12 新增）：以前整行 cursor:pointer 却点不动、勾了也没任何变化，
+         40 张清单里勾到哪张全靠眼睛记。现在整行可点 + 选中整行铺淡蓝。 */
+      #${panelId} .tm-batch-item.is-checked { background: #e8f1ff; }
+      #${panelId} .tm-batch-item.is-checked:hover { background: #dbe9ff; }
+      #${panelId} .tm-batch-item.is-checked .tm-batch-item-name-text { color: var(--tm-blue-dark); }
       #${panelId} .tm-batch-item input { margin: 0; }
       /* 通用单元格：一律单行省略，全量文本塞 title */
       #${panelId} .tm-batch-c {
         min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
       }
-      #${panelId} .tm-batch-item-seller { color: #595959; font-size: 12.5px; }
+      #${panelId} .tm-batch-item-seller { color: var(--tm-text-2); font-size: var(--tm-fs-sm); }
       /* 名称行 = 名字 + 「×N」同名角标（和表格客户格右上角那个同色同口径） */
       #${panelId} .tm-batch-item-name {
         display: flex; align-items: center; gap: 6px;
       }
       #${panelId} .tm-batch-item-name-text {
-        min-width: 0; font-weight: 600; color: #1f2937;
+        min-width: 0; font-weight: 600; color: var(--tm-text-1);
         overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        transition: color var(--tm-dur) var(--tm-ease);
       }
       #${panelId} .tm-batch-item-dup {
-        flex: 0 0 auto; padding: 0 5px; border-radius: 7px;
-        font-size: 10px; line-height: 14px; font-style: normal; font-weight: 600;
+        flex: 0 0 auto; padding: 0 6px; border-radius: var(--tm-r-pill);
+        font-size: var(--tm-fs-xs); line-height: 15px; font-style: normal; font-weight: 600;
         color: #fff;
       }
       #${panelId} .tm-batch-item-code {
-        color: #a8b0bd; font-size: 12px; font-variant-numeric: tabular-nums;
+        color: var(--tm-text-3); font-size: var(--tm-fs-sm); font-variant-numeric: tabular-nums;
       }
       /* 金额块：上行金额、下行「数量 × 单价」（和列表金额格下面那行小字同口径） */
       #${panelId} .tm-batch-item-amount {
         display: flex; flex-direction: column; align-items: flex-end; gap: 1px;
-        color: #595959; font-variant-numeric: tabular-nums;
+        color: var(--tm-text-2); font-variant-numeric: tabular-nums;
       }
       #${panelId} .tm-batch-item-money { font-style: normal; }
       /* 创建人 + 时间：上行姓名、下行时间（原来格子里就是上下两行，照搬） */
@@ -3726,44 +3986,60 @@
         display: flex; flex-direction: column; gap: 1px; line-height: 1.3;
       }
       #${panelId} .tm-batch-item-creator > b {
-        min-width: 0; font-weight: 400; color: #1f2937; font-size: 12.5px;
+        min-width: 0; font-weight: 400; color: var(--tm-text-1); font-size: var(--tm-fs-sm);
         overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
       }
       #${panelId} .tm-batch-item-creator > i {
-        min-width: 0; font-style: normal; color: #a8b0bd; font-size: 11px;
+        min-width: 0; font-style: normal; color: var(--tm-text-3); font-size: var(--tm-fs-xs);
         font-variant-numeric: tabular-nums;
         overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
       }
-      #${panelId} .tm-batch-item-status { color: #595959; font-size: 12.5px; }
-      #${panelId} .tm-batch-item-source { color: #8c8c8c; font-size: 12px; }
+      #${panelId} .tm-batch-item-status { color: var(--tm-text-2); font-size: var(--tm-fs-sm); }
+      #${panelId} .tm-batch-item-source { color: var(--tm-text-3); font-size: var(--tm-fs-sm); }
       #${panelId} .tm-batch-item-qty {
-        font-size: 11px; line-height: 1.25; color: #a8b0bd; white-space: nowrap;
+        font-size: var(--tm-fs-xs); line-height: 1.25; color: var(--tm-text-3); white-space: nowrap;
       }
       #${panelId} .tm-batch-item-qty:empty { display: none; }
       /* 明细缺单位 / 缺数量：和表格里金额格那行同一口径，标红 */
-      #${panelId} .tm-batch-item-qty.is-incomplete { color: #ff4d4f; }
+      #${panelId} .tm-batch-item-qty.is-incomplete { color: #d93a3a; }
       #${panelId} .tm-batch-foot {
         display: flex; justify-content: flex-end; gap: 8px;
-        padding: 12px 16px; border-top: 1px solid #f0f0f0;
+        padding: 12px 18px; border-top: 1px solid var(--tm-line);
       }
       #${panelId} .tm-batch-btn {
-        height: 32px; padding: 0 16px; border-radius: 6px; border: 1px solid #d9d9d9;
-        background: #fff; color: #1f2937; font-size: 13px; cursor: pointer;
+        height: 32px; padding: 0 16px; border-radius: var(--tm-r-ctl);
+        border: 1px solid var(--tm-line-2);
+        background: #fff; color: var(--tm-text-1); font-size: var(--tm-fs-md); cursor: pointer;
+        transition: border-color var(--tm-dur) var(--tm-ease), color var(--tm-dur) var(--tm-ease),
+                    background var(--tm-dur) var(--tm-ease), transform 100ms var(--tm-ease);
       }
-      #${panelId} .tm-batch-btn:hover { border-color: #237ffe; color: #237ffe; }
+      #${panelId} .tm-batch-btn:hover { border-color: var(--tm-blue); color: var(--tm-blue); }
       #${panelId} .tm-batch-btn.primary {
-        background: #237ffe; border-color: #237ffe; color: #fff;
+        background: var(--tm-blue); border-color: var(--tm-blue); color: #fff;
       }
-      #${panelId} .tm-batch-btn.primary:hover { background: #1a6fe0; color: #fff; }
+      #${panelId} .tm-batch-btn.primary:hover {
+        background: var(--tm-blue-dark); border-color: var(--tm-blue-dark); color: #fff;
+      }
+      #${panelId} .tm-batch-btn:disabled { cursor: not-allowed; }
       /* 「打包为 ZIP」勾选框：跟格式按钮同一行，靠右停靠 */
       #${panelId} .tm-batch-zip {
         display: inline-flex; align-items: center; gap: 6px;
-        margin-left: auto; padding: 4px 8px; border-radius: 6px;
-        font-size: 12px; color: #595959; cursor: pointer; user-select: none;
+        margin-left: auto; padding: 5px 8px; border-radius: var(--tm-r-ctl);
+        font-size: var(--tm-fs-sm); color: var(--tm-text-2); cursor: pointer; user-select: none;
+        transition: color var(--tm-dur) var(--tm-ease), background var(--tm-dur) var(--tm-ease);
       }
-      #${panelId} .tm-batch-zip:hover { color: #237ffe; background: #f4f8ff; }
+      #${panelId} .tm-batch-zip:hover { color: var(--tm-blue); background: var(--tm-blue-weak); }
       #${panelId} .tm-batch-zip input { margin: 0; cursor: pointer; }
       #${panelId} .tm-batch-zip input:disabled { cursor: not-allowed; }
+
+      /* 按下反馈 + 键盘焦点（§1 / §14）：以前只有 hover，按下那一下没有任何回应 */
+      #${panelId} button:active { transform: scale(.97); }
+      #${panelId} button:focus-visible {
+        outline: 2px solid var(--tm-blue); outline-offset: 2px;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #${panelId} button:active { transform: none; }
+      }
     `;
     document.head.appendChild(style);
 
@@ -3779,10 +4055,12 @@
     const title = document.createElement("span");
     title.className = "tm-batch-title";
     title.textContent = "批量下载发票";
-    const close = document.createElement("span");
+    const close = document.createElement("button");
+    close.type = "button";
     close.className = "tm-batch-close";
     close.textContent = "×";
     close.title = "关闭";
+    close.setAttribute("aria-label", "关闭批量下载");
     head.append(title, close);
 
     const formats = document.createElement("div");
@@ -3857,6 +4135,13 @@
       const boxes = [...list.querySelectorAll(".tm-batch-item input")];
       const checked = boxes.filter((input) => input.checked).length;
 
+      /* 勾选态同步到整行（CSS 的 .is-checked）：以前勾了只有那个 4×4 的小方框变蓝，
+         行本身毫无变化，清单一长就容易勾错。 */
+      list.querySelectorAll(".tm-batch-item").forEach((row) => {
+        const input = row.querySelector("input");
+        row.classList.toggle("is-checked", !!(input && input.checked));
+      });
+
       count.textContent = "已选 " + checked + "/" + boxes.length;
       allBox.checked = checked > 0 && checked === boxes.length;
       allBox.indeterminate = checked > 0 && checked < boxes.length;
@@ -3876,9 +4161,41 @@
 
     list.addEventListener("change", syncCount);
 
+    /* 整行可点（2026-12-12）：CSS 里 cursor:pointer 承诺了「整行能点」，
+       实际以前只有那个 4×4 的小方框能点 —— 承诺和现实不符（§16 mapping）。 */
+    list.addEventListener("click", (event) => {
+      if (event.target?.closest?.("input")) return; // 点勾选框本身走原生 change
+      const row = event.target?.closest?.(".tm-batch-item");
+      if (!row) return;
+      /* 只有「这次点击落在用户正在拖的选区里」才放行 —— 不能用
+         `String(getSelection())` 粗略判断：页面上别处留着旧选区时也会误判成在选字，
+         整行点击就全失灵了。 */
+      const sel = window.getSelection && window.getSelection();
+      if (sel && !sel.isCollapsed && sel.containsNode && sel.containsNode(row, true)) return;
+      const input = row.querySelector('input[type="checkbox"]');
+      if (!input) return;
+      input.checked = !input.checked;
+      syncCount();
+    });
+
     const hide = () => {
-      panel.style.display = "none";
+      /* 退场只撤 is-shown，display 等淡出结束再关。
+         200ms 内又被打开也没事：show 里 clearTimeout + 重新加回 is-shown（§3 可打断）。 */
+      panel.classList.remove("is-shown");
+      clearTimeout(panel.__tmHideTimer);
+      panel.__tmHideTimer = setTimeout(() => {
+        panel.style.display = "none";
+      }, 200);
     };
+
+    const show = () => {
+      clearTimeout(panel.__tmHideTimer);
+      panel.style.display = "block";
+      // 同一帧加 is-shown 不触发过渡，必须等下一帧
+      requestAnimationFrame(() => panel.classList.add("is-shown"));
+    };
+
+    panel.tmShow = show;
 
     close.addEventListener("click", hide);
     cancel.addEventListener("click", hide);
@@ -3991,7 +4308,11 @@
     );
 
     items.forEach((item) => {
-      const row = document.createElement("label");
+      /* 行必须是 div 不能是 label（2026-12-13 修）：行里装着 checkbox，
+         用 label 会有两条勾选路径同时生效 —— label 的原生激活行为 + 下面
+         list 上那个整行点击委托，一次点击勾上又被翻回去，实测怎么点都选不中。
+         现在整行点击只走 JS 一条路，语义也更明确。 */
+      const row = document.createElement("div");
       row.className = "tm-batch-item";
       // 明细后到（refreshRowHint）时要按申请单号回填数量小字
       row.dataset.applyCode = item.applyCode;
@@ -4107,7 +4428,8 @@
       list.appendChild(row);
     });
 
-    panel.style.display = "block";
+    if (panel.tmShow) panel.tmShow();
+    else panel.style.display = "block";
     list.scrollTop = 0;
     if (panel.tmSyncCount) panel.tmSyncCount();
   }
@@ -4234,7 +4556,19 @@
 
   function hideDownloadMenu() {
     const menu = document.getElementById(DOWNLOAD_MENU_ID);
-    if (menu) menu.style.display = "none";
+    if (!menu || menu.style.display === "none") {
+      menuTargetLink = null;
+      return;
+    }
+    /* 退场：立刻断掉指针事件（否则淡出的 140ms 里它还会挡住下面的点击），
+       再让 class 撤掉做淡出，display 收尾。 */
+    menu.classList.remove("is-shown");
+    menu.style.pointerEvents = "none";
+    clearTimeout(menu.__tmHideTimer);
+    menu.__tmHideTimer = setTimeout(() => {
+      menu.style.display = "none";
+      menu.style.pointerEvents = "";
+    }, 140);
     menuTargetLink = null;
   }
 
@@ -5548,7 +5882,12 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
 
   function closeQrPanel() {
     const panel = document.getElementById(QR_PANEL_ID);
-    if (panel) panel.remove();
+    if (!panel || panel.dataset.tmClosing === "1") return;
+    // 先淡出再移除；淡出期间再 show 会撤掉这个标记（见 showQrPanel）
+    panel.dataset.tmClosing = "1";
+    panel.classList.remove("is-shown");
+    clearTimeout(panel.__tmRemoveTimer);
+    panel.__tmRemoveTimer = setTimeout(() => panel.remove(), 200);
   }
 
   /* 样式照票易通后台「发票发送/下载」那张弹窗抄的（2026-12-09 红领巾指定）：
@@ -5560,17 +5899,31 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const style = document.createElement("style");
     style.id = QR_PANEL_ID + "-style";
     style.textContent = [
-      "div#" + QR_PANEL_ID + "{position:fixed;inset:0;z-index:2147483640;display:flex;",
+      TM_TOKENS,
+      /* ⚠️ 这张卡片是给**客户**扫的，视觉刻意贴着票易通的「发票发送/下载」弹窗
+         （2px 圆角 + #1890ff + 灰字提示），这是 2026-12-09 红领巾指定的：
+         客户看着跟票易通自己发的没差别，才不会被当成野链接。
+         所以这里不并进内部那套 10/14px 圆角 + #237ffe 的体系 —— 别顺手「统一」掉。
+         这次只修两件不属于风格的事：① 建 DOM 即显示导致的空卡片闪烁；
+         ② 弹层没有任何进出场（display 硬切）。 */
+      "div#" + QR_PANEL_ID + "{position:fixed;inset:0;z-index:2147483640;display:none;",
       "align-items:center;justify-content:center;background:rgba(0,0,0,.45);",
+      "opacity:0;transition:opacity 180ms cubic-bezier(.22,.61,.36,1);",
       "font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;color:rgba(0,0,0,.85)}",
+      "div#" + QR_PANEL_ID + ".is-shown{opacity:1}",
       "div#" + QR_PANEL_ID + " .tm-qr-card{width:430px;max-width:94vw;max-height:92vh;overflow:auto;",
-      "background:#fff;border-radius:6px;box-shadow:0 12px 40px rgba(0,0,0,.2)}",
+      "background:#fff;border-radius:6px;box-shadow:0 12px 40px rgba(0,0,0,.2);",
+      "transform:scale(.985);transition:transform 180ms cubic-bezier(.22,.61,.36,1)}",
+      "div#" + QR_PANEL_ID + ".is-shown .tm-qr-card{transform:scale(1)}",
+      "@media (prefers-reduced-motion: reduce){",
+      "div#" + QR_PANEL_ID + " .tm-qr-card,div#" + QR_PANEL_ID + ".is-shown .tm-qr-card{transform:none;transition:none}}",
       "div#" + QR_PANEL_ID + " .tm-qr-head{display:flex;align-items:center;justify-content:space-between;",
       "padding:14px 18px;border-bottom:1px solid #f0f0f0}",
       "div#" + QR_PANEL_ID + " .tm-qr-title{font-size:15px;font-weight:600}",
       "div#" + QR_PANEL_ID + " .tm-qr-x{border:0;background:none;font-size:20px;line-height:1;",
-      "color:#999;cursor:pointer;padding:0 4px}",
-      "div#" + QR_PANEL_ID + " .tm-qr-x:hover{color:#333}",
+      "color:#999;cursor:pointer;padding:0 4px;border-radius:4px}",
+      "div#" + QR_PANEL_ID + " .tm-qr-x:hover{color:#333;background:#f5f5f5}",
+      "div#" + QR_PANEL_ID + " .tm-qr-x:focus-visible{outline:2px solid #1890ff;outline-offset:2px}",
       "div#" + QR_PANEL_ID + " .tm-qr-tip{color:#888;font-size:13px;text-align:center;margin:20px 0 16px}",
       "div#" + QR_PANEL_ID + " canvas{display:block;margin:0 auto;width:200px;height:200px}",
       "div#" + QR_PANEL_ID + " .tm-qr-info{margin:16px 24px 0;padding:16px 24px;max-width:350px;",
@@ -5580,8 +5933,11 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       "div#" + QR_PANEL_ID + " .tm-qr-actions{display:flex;justify-content:center;gap:16px;",
       "margin:20px 0 18px}",
       "div#" + QR_PANEL_ID + " .tm-qr-btn{padding:5px 16px;border:1px solid #1890ff;border-radius:2px;",
-      "background:#fff;color:#1890ff;cursor:pointer;font-size:13px}",
+      "background:#fff;color:#1890ff;cursor:pointer;font-size:13px;",
+      "transition:background 150ms,border-color 150ms,color 150ms,transform 100ms}",
       "div#" + QR_PANEL_ID + " .tm-qr-btn:hover{background:#1890ff;color:#fff}",
+      "div#" + QR_PANEL_ID + " .tm-qr-btn:active{transform:scale(.97)}",
+      "div#" + QR_PANEL_ID + " .tm-qr-btn:focus-visible{outline:2px solid #1890ff;outline-offset:2px}",
       "div#" + QR_PANEL_ID + " .tm-qr-btn:disabled{opacity:.5;cursor:default}",
     ].join("");
     document.head.appendChild(style);
@@ -5713,6 +6069,14 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
         "二维码生成失败：链接过长，请用「复制发票链接」发给客户";
       panel.querySelector('[data-act="qr"]').disabled = true;
     }
+
+    /* 显示（2026-12-12）：面板默认 display:none —— 以前建 DOM 那一刻就 flex，
+       所以点「二维码」会先闪出一个空白卡片，等接口回来才填内容。 */
+    delete panel.dataset.tmClosing;
+    clearTimeout(panel.__tmRemoveTimer);
+    panel.style.display = "flex";
+    // 同一帧改 display + opacity 不过渡，等一帧再上 is-shown
+    requestAnimationFrame(() => panel.classList.add("is-shown"));
   }
 
   async function startInvoiceQr(applyCode) {
@@ -5723,7 +6087,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     }
 
     ensureQrPanel();
-    showDownloadTip("正在生成二维码…", true, 20000);
+    showDownloadTip("正在生成二维码…", "progress", 20000);
 
     // 短链必须在登录态下取（跟「下载发票」同一个接口，命中缓存就不重复请求）
     let urls = null;
@@ -5776,20 +6140,30 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const style = document.createElement("style");
     style.id = DOWNLOAD_MENU_ID + "-style";
     style.textContent = [
+      TM_TOKENS,
       "div#" + DOWNLOAD_MENU_ID + "{position:fixed;z-index:2147483600;display:none;",
-      "min-width:150px;padding:6px 0;background:#fff;border:1px solid #e8e8e8;border-radius:8px;",
-      "box-shadow:0 8px 24px rgba(15,23,42,.16);color:#1f2937;",
-      "font:13px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;",
+      "min-width:150px;padding:6px 0;background:#fff;border:1px solid var(--tm-line-2);",
+      "border-radius:var(--tm-r-card);",
+      "box-shadow:var(--tm-shadow-card);color:var(--tm-text-1);",
+      "opacity:0;transform:scale(.96);transform-origin:top left;",
+      "transition:opacity 140ms cubic-bezier(.22,.61,.36,1),transform 140ms cubic-bezier(.22,.61,.36,1);",
+      "font:var(--tm-fs-md)/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;",
       "user-select:none;-webkit-user-select:none}",
+      /* 从点击处「长出来」（§7 空间一致性）而不是凭空淡入 */
+      "div#" + DOWNLOAD_MENU_ID + ".is-shown{opacity:1;transform:scale(1)}",
+      "@media (prefers-reduced-motion: reduce){",
+      "div#" + DOWNLOAD_MENU_ID + "{transform:none;transition:opacity 140ms linear}",
+      "div#" + DOWNLOAD_MENU_ID + ".is-shown{transform:none}}",
       "div#" + DOWNLOAD_MENU_ID + " .tm-inv-menu-item{display:flex;align-items:center;",
-      "justify-content:space-between;gap:16px;padding:7px 14px;cursor:pointer;white-space:nowrap}",
-      "div#" + DOWNLOAD_MENU_ID + " .tm-inv-menu-item:hover{background:#f4f0ff;color:#6d28d9}",
+      "justify-content:space-between;gap:16px;padding:7px 14px;cursor:pointer;white-space:nowrap;",
+      "transition:background 120ms,color 120ms}",
+      "div#" + DOWNLOAD_MENU_ID + " .tm-inv-menu-item:hover{background:var(--tm-blue-weak);color:var(--tm-blue-dark)}",
       "div#" + DOWNLOAD_MENU_ID + " .tm-inv-menu-item.is-disabled{opacity:.4;cursor:not-allowed;",
       "pointer-events:none}",
-      "div#" + DOWNLOAD_MENU_ID + " .tm-inv-menu-item.is-busy .tm-inv-menu-label{color:#6d28d9}",
-      "div#" + DOWNLOAD_MENU_ID + " .tm-inv-menu-hint{color:#9ca3af;font-size:12px}",
-      "div#" + DOWNLOAD_MENU_ID + " .tm-inv-menu-item:hover .tm-inv-menu-hint{color:#a78bfa}",
-      "div#" + DOWNLOAD_MENU_ID + " .tm-inv-menu-sep{height:1px;margin:5px 0;background:#f0f0f0}",
+      "div#" + DOWNLOAD_MENU_ID + " .tm-inv-menu-item.is-busy .tm-inv-menu-label{color:var(--tm-blue-dark)}",
+      "div#" + DOWNLOAD_MENU_ID + " .tm-inv-menu-hint{color:var(--tm-text-3);font-size:var(--tm-fs-sm)}",
+      "div#" + DOWNLOAD_MENU_ID + " .tm-inv-menu-item:hover .tm-inv-menu-hint{color:var(--tm-blue)}",
+      "div#" + DOWNLOAD_MENU_ID + " .tm-inv-menu-sep{height:1px;margin:5px 0;background:var(--tm-line)}",
     ].join("");
     document.head.appendChild(style);
 
@@ -5876,9 +6250,15 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     menuTargetLink = link;
     syncMenuAvailability(menu, getRowApplyCode(link.closest("tr")));
 
+    clearTimeout(menu.__tmHideTimer);
+    menu.style.pointerEvents = "";
+    menu.classList.remove("is-shown");
     menu.style.display = "block";
     menu.style.left = "0px";
     menu.style.top = "0px";
+    /* 量尺寸前先把进场用的 scale 去掉 —— 带 scale(.96) 量出来的 rect 是缩过的，
+       定位会往里偏 4%。量完再复位成起始态，下一帧进 is-shown。 */
+    menu.style.transform = "scale(1)";
 
     const rect = menu.getBoundingClientRect();
     const gap = 8;
@@ -5890,6 +6270,16 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
 
     menu.style.left = Math.round(left) + "px";
     menu.style.top = Math.round(top) + "px";
+
+    // 从点击点「长出来」（§7 锚定来源）：origin 换算成菜单内坐标，夹在自身范围内
+    menu.style.transformOrigin =
+      Math.max(0, Math.min(rect.width, clientX - left)) +
+      "px " +
+      Math.max(0, Math.min(rect.height, clientY - top)) +
+      "px";
+    menu.style.transform = "";
+
+    requestAnimationFrame(() => menu.classList.add("is-shown"));
   }
 
   // 抢在站点自己的 onClick 之前接管（document 捕获阶段，React 的委托跑在后面）
@@ -6619,16 +7009,23 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const style = document.createElement("style");
     style.id = STATUS_TIP_ID + "-style";
     style.textContent = `
+      ${TM_TOKENS}
+      /* 2026-12-12：改成和「金额明细」同一套白底 + 描边 + 大圆角。
+         以前这里深色 #1c2026、那边白色描边，同一张表上挪两格就换了一套视觉隐喻。
+         现在只靠左侧 3px 红边区分「错误型」和「信息型」，其余完全一致。
+         这里**不加进出场动画** —— hover 提示要即时（§1），淡入淡出反而会闪。 */
       #${STATUS_TIP_ID} {
         position: fixed; z-index: 2147483402; display: none;
         box-sizing: border-box;
         min-width: 96px; max-width: 340px;
-        padding: 7px 10px;
-        background: rgba(28, 32, 38, .96);
-        color: #fff;
-        border-radius: 6px;
-        box-shadow: 0 8px 22px rgba(15, 23, 42, .26);
-        font: 12px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+        padding: 8px 11px;
+        background: #fff;
+        border: 1px solid var(--tm-line-2);
+        border-left: 3px solid #d93a3a;
+        color: var(--tm-text-1);
+        border-radius: var(--tm-r-card);
+        box-shadow: var(--tm-shadow-card);
+        font: var(--tm-fs-sm)/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
         white-space: pre-wrap;
         overflow-wrap: anywhere;
         pointer-events: none;
@@ -6757,57 +7154,60 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const style = document.createElement("style");
     style.id = DETAIL_POP_ID + "-style";
     style.textContent = `
+      ${TM_TOKENS}
       #${DETAIL_POP_ID} {
         position: fixed; z-index: 2147483400; display: none;
         min-width: 300px; max-width: 440px;
-        padding: 9px 12px 7px;
-        background: #fff; border: 1px solid #e8ebf0; border-radius: 10px;
-        box-shadow: 0 10px 30px rgba(15,23,42,.16);
-        font: 12px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-        color: #1f2937; pointer-events: none;
+        padding: 9px 12px 8px;
+        background: #fff; border: 1px solid var(--tm-line-2);
+        border-left: 3px solid var(--tm-blue);
+        border-radius: var(--tm-r-card);
+        box-shadow: var(--tm-shadow-card);
+        font: var(--tm-fs-sm)/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+        color: var(--tm-text-1); pointer-events: none;
       }
       #${DETAIL_POP_ID} .tm-detail-head {
         display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
-        padding-bottom: 6px; border-bottom: 1px solid #eef1f5;
-        font-size: 12px; font-weight: 500;
+        padding-bottom: 6px; border-bottom: 1px solid var(--tm-line);
+        font-size: var(--tm-fs-sm); font-weight: 600;
       }
       #${DETAIL_POP_ID} .tm-detail-head em {
-        font-style: normal; font-weight: 400; font-size: 11px; color: #97a1ae;
+        font-style: normal; font-weight: 400; font-size: var(--tm-fs-xs); color: var(--tm-text-3);
       }
       #${DETAIL_POP_ID} .tm-detail-row {
         display: flex; align-items: baseline; gap: 8px; padding: 4px 0;
       }
       #${DETAIL_POP_ID} .tm-detail-row + .tm-detail-row { border-top: 1px solid #f7f8fa; }
       #${DETAIL_POP_ID} .tm-detail-row.is-head {
-        color: #97a1ae; font-size: 11px; padding: 6px 0 3px; border-top: 0;
+        color: var(--tm-text-3); font-size: var(--tm-fs-xs); padding: 6px 0 3px; border-top: 0;
       }
       #${DETAIL_POP_ID} .tm-detail-name {
         flex: 1 1 auto; min-width: 0; overflow: hidden;
         text-overflow: ellipsis; white-space: nowrap;
       }
       #${DETAIL_POP_ID} .tm-detail-unit {
-        flex: 0 0 24px; text-align: center; color: #97a1ae; font-size: 11px;
+        flex: 0 0 24px; text-align: center; color: var(--tm-text-3); font-size: var(--tm-fs-xs);
       }
       #${DETAIL_POP_ID} .tm-detail-qty {
         flex: 0 0 44px; text-align: right; font-variant-numeric: tabular-nums;
       }
       #${DETAIL_POP_ID} .tm-detail-price {
-        flex: 0 0 62px; text-align: right; color: #5f6b7a;
+        flex: 0 0 62px; text-align: right; color: var(--tm-text-2);
         font-variant-numeric: tabular-nums;
       }
       #${DETAIL_POP_ID} .tm-detail-amount {
         flex: 0 0 74px; text-align: right; font-variant-numeric: tabular-nums;
       }
       #${DETAIL_POP_ID} .tm-detail-total {
-        border-top: 1px solid #e8ebf0; margin-top: 3px; padding-top: 6px; font-weight: 500;
+        border-top: 1px solid var(--tm-line-2); margin-top: 3px; padding-top: 6px; font-weight: 600;
       }
-      #${DETAIL_POP_ID} .tm-detail-empty { color: #97a1ae; padding: 8px 0 2px; }
+      #${DETAIL_POP_ID} .tm-detail-empty { color: var(--tm-text-3); padding: 8px 0 2px; }
       /* 缺单位 / 缺数量的脚注：灰字提示，真正标红的是「缺的那一格」和金额格那行 */
       #${DETAIL_POP_ID} .tm-detail-note {
-        margin-top: 5px; font-size: 11px; line-height: 15px; color: #97a1ae;
+        margin-top: 5px; font-size: var(--tm-fs-xs); line-height: 15px; color: var(--tm-text-3);
       }
       #${DETAIL_POP_ID} .tm-detail-unit.is-miss,
-      #${DETAIL_POP_ID} .tm-detail-qty.is-miss { color: #ff4d4f; }
+      #${DETAIL_POP_ID} .tm-detail-qty.is-miss { color: #d93a3a; }
     `;
     document.head.appendChild(style);
 
