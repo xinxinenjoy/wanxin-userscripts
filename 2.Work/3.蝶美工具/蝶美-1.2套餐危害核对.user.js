@@ -3207,7 +3207,7 @@
     #${TOOL_ID}.dock-left .tool-resize-handle{right:0;left:auto}
     #${TOOL_ID} .tool-resize-handle::after{
       content:"";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);
-      width:3px;height:44px;border-radius:3px;background:#409eff;opacity:0;
+      width:3px;height:44px;border-radius:4px;background:#409eff;opacity:0;
       transition:opacity .16s
     }
     #${TOOL_ID} .tool-resize-handle:hover::after,
@@ -3218,7 +3218,7 @@
     }
     #${TOOL_ID} .tool-height-resize-handle::after{
       content:"";position:absolute;left:50%;bottom:2px;width:44px;height:3px;
-      transform:translateX(-50%);border-radius:3px;background:#c0c4cc;opacity:.55
+      transform:translateX(-50%);border-radius:4px;background:#c0c4cc;opacity:.55
     }
     #${TOOL_ID} .tool-height-resize-handle:hover::after,
     #${TOOL_ID}.is-height-resizing .tool-height-resize-handle::after{
@@ -3239,14 +3239,14 @@
     #${TOOL_ID} .tool-mini-status,
     #${TOOL_ID} .tool-mini-run{display:none}
     #${TOOL_ID} .tool-mini-status{
-      font-size:12px;font-weight:400;color:#909399;
+      font-size:12px;font-weight:400;color:#606266;
       padding-left:10px;border-left:1px solid #dfe6ef;
       white-space:nowrap;overflow:hidden;text-overflow:ellipsis
     }
     #${TOOL_ID} .tool-mini-run{
       align-items:center;justify-content:center;
-      padding:4px 12px;margin-left:auto;border:0;border-radius:5px;
-      background:#409eff;color:#fff;font-size:12px;font-weight:800;cursor:pointer
+      padding:4px 12px;margin-left:auto;border:0;border-radius:6px;
+      background:#409eff;color:#fff;font-size:12px;font-weight:700;cursor:pointer
     }
     #${TOOL_ID} .tool-mini-run:hover{filter:brightness(.95)}
     #${TOOL_ID}.is-collapsed .tool-header{padding:7px 12px;font-size:13px;background:#fff}
@@ -3285,11 +3285,11 @@
       width:16px;height:16px;flex:0 0 auto;
       display:inline-flex;align-items:center;justify-content:center;
       border-radius:50%;background:#fff;
-      color:#2677c8;font-size:10px;font-weight:900;line-height:1
+      color:#2677c8;font-size:10px;font-weight:700;line-height:1
     }
     #${TOOL_ID} .tool-edge-collapse .edge-label{
       writing-mode:vertical-rl;text-orientation:upright;
-      font-size:11px;font-weight:800;letter-spacing:1.5px;line-height:1;white-space:nowrap
+      font-size:11px;font-weight:700;letter-spacing:1.5px;line-height:1;white-space:nowrap
     }
     /* 靠右停靠：把手压在面板左缘外侧，常态只露 8px */
     #${TOOL_ID}.dock-right .tool-edge-collapse{left:-18px;right:auto}
@@ -3300,7 +3300,7 @@
     #${TOOL_ID}.is-collapsed .tool-edge-collapse{display:none}
     #${TOOL_ID} .tool-body{
       flex:1;min-height:0;padding:10px 14px 17px;overflow:auto;
-      max-height:none;scroll-behavior:smooth
+      max-height:none
     }
     #${TOOL_ID} .tool-sticky-zone{
       position:sticky;top:-10px;z-index:20;
@@ -3316,7 +3316,7 @@
     /* 通高侧栏用不到上下调高把手；左右调宽把手见上面 */
     #${TOOL_ID} .tool-height-resize-handle{display:none}
     #${TOOL_ID} .tool-help{
-      margin:10px 0 0;border:1px solid #e4e7ed;border-radius:5px;
+      margin:10px 0 0;border:1px solid #e4e7ed;border-radius:6px;
       background:#f5f7fa;overflow:hidden
     }
     #${TOOL_ID} .tool-help summary{padding:8px 10px;cursor:pointer;color:#606266;font-size:12px;font-weight:700;user-select:none;list-style:none}
@@ -3326,7 +3326,7 @@
     #${TOOL_ID} .tool-help[open] summary{border-bottom:1px solid #e4e7ed}
     #${TOOL_ID} .tool-tip{padding:8px 10px;background:#fff;color:#606266;font-size:12px;line-height:1.65}
     #${TOOL_ID} .tool-buttons{display:flex;gap:8px}
-    #${TOOL_ID} .tool-action{flex:1;padding:9px;border:0;border-radius:5px;color:#fff;font-size:14px;cursor:pointer}
+    #${TOOL_ID} .tool-action{flex:1;padding:9px;border:0;border-radius:6px;color:#fff;font-size:14px;cursor:pointer}
     #${TOOL_ID} .tool-run{background:#409eff}
     #${TOOL_ID} .tool-clear{background:#909399}
 
@@ -3336,7 +3336,7 @@
     }
     #${TOOL_ID} .tool-reference-button{
       min-width:0;padding:7px 4px;border:1px solid #dcdfe6;
-      border-radius:5px;background:#f5f7fa;color:#606266;
+      border-radius:6px;background:#f5f7fa;color:#606266;
       font-size:11px;font-weight:700;cursor:pointer;letter-spacing:0;
       white-space:nowrap;overflow:visible
     }
@@ -3358,11 +3358,11 @@
     #${TOOL_ID} .tool-reference-panel-header{
       display:flex;align-items:center;justify-content:space-between;gap:8px;
       padding:7px 9px;border-bottom:1px solid #d9ecff;
-      background:#ecf5ff;color:#337ecc;font-size:11px;font-weight:900
+      background:#ecf5ff;color:#337ecc;font-size:11px;font-weight:700
     }
     #${TOOL_ID} .tool-reference-panel-note{
       padding:6px 9px;border-bottom:1px solid #ebeef5;
-      background:#fff;color:#909399;font-size:10px;line-height:1.5
+      background:#fff;color:#606266;font-size:10px;line-height:1.5
     }
     #${TOOL_ID} .tool-reference-panel-body{
       max-height:260px;padding:7px 9px;overflow:auto;background:#fff
@@ -3381,18 +3381,18 @@
       display:flex;justify-content:flex-end;margin-top:7px
     }
     #${TOOL_ID} .rule-export{
-      width:auto;padding:6px 9px;border:0;border-radius:5px;
-      color:#fff;font-size:11px;font-weight:800;cursor:pointer
+      width:auto;padding:6px 9px;border:0;border-radius:6px;
+      color:#fff;font-size:11px;font-weight:700;cursor:pointer
     }
     #${TOOL_ID} .rule-export.alias{background:#409eff}
     #${TOOL_ID} .rule-export.ignore{background:#909399}
     #${TOOL_ID} .tool-copy-all{
       display:none;width:auto;min-width:0;margin:8px 10px 10px auto;
-      padding:6px 10px;background:#67c23a;border-radius:5px;
-      font-size:11px;font-weight:800
+      padding:6px 10px;background:#67c23a;border-radius:6px;
+      font-size:11px;font-weight:700
     }
     #${TOOL_ID} .tool-summary{
-      margin-top:9px;padding:8px;border:1px solid #e4e7ed;border-radius:7px;
+      margin-top:9px;padding:8px;border:1px solid #e4e7ed;border-radius:6px;
       background:#fff;color:#303133;font-size:13px;line-height:1.5
     }
     #${TOOL_ID} .summary-status{
@@ -3405,13 +3405,13 @@
     #${TOOL_ID} .summary-status-icon{
       flex:0 0 auto;width:20px;height:20px;border-radius:50%;display:flex;
       align-items:center;justify-content:center;background:currentColor;color:#fff;
-      font-weight:800;font-size:12px
+      font-weight:700;font-size:12px
     }
-    #${TOOL_ID} .summary-status-title{font-size:13px;font-weight:900;color:currentColor}
+    #${TOOL_ID} .summary-status-title{font-size:13px;font-weight:700;color:currentColor}
     #${TOOL_ID} .summary-status-text{margin-top:0;font-size:11px;color:#606266}
     #${TOOL_ID} .summary-block-title{
       display:flex;align-items:center;justify-content:space-between;
-      margin-top:7px;color:#606266;font-size:11px;font-weight:900
+      margin-top:7px;color:#606266;font-size:11px;font-weight:700
     }
     #${TOOL_ID} .summary-block-title:first-of-type{margin-top:7px}
     #${TOOL_ID} .summary-grid{
@@ -3419,15 +3419,15 @@
     }
     #${TOOL_ID} .summary-stat{
       min-height:45px;display:flex;flex-direction:column;justify-content:center;
-      padding:6px 6px;border:1px solid #ebeef5;border-radius:6px;background:#f7f8fa
+      padding:6px 7px;border:0;border-radius:6px;background:#f7f8fa
     }
     #${TOOL_ID} .summary-stat-label{
-      display:block;color:#606266;font-size:10px;font-weight:800;
+      display:block;color:#606266;font-size:10px;font-weight:700;
       line-height:1.25;white-space:nowrap
     }
     #${TOOL_ID} .summary-stat-value{
       display:block;margin-top:2px;color:#303133;font-size:18px;
-      line-height:1.1;font-weight:900
+      line-height:1.1;font-weight:700
     }
     #${TOOL_ID} .summary-stat.total{
       border-color:#dcdfe6;background:#f7f8fa
@@ -3466,16 +3466,16 @@
     }
     #${TOOL_ID} .summary-mini-stat{
       min-height:38px;display:flex;align-items:center;justify-content:space-between;
-      gap:5px;padding:6px 7px;border:1px solid #ebeef5;border-radius:6px;
+      gap:5px;padding:6px 7px;border:0;border-radius:6px;
       background:#f7f8fa;color:#606266
     }
     #${TOOL_ID} .summary-mini-stat-label{
-      min-width:0;font-size:10px;font-weight:800;line-height:1.25
+      min-width:0;font-size:10px;font-weight:700;line-height:1.25
     }
     #${TOOL_ID} .summary-mini-stat-value{
       flex:0 0 auto;min-width:25px;height:25px;display:flex;
-      align-items:center;justify-content:center;border-radius:5px;
-      background:#fff;color:#303133;font-size:15px;font-weight:900
+      align-items:center;justify-content:center;border-radius:6px;
+      background:#fff;color:#303133;font-size:15px;font-weight:700
     }
     #${TOOL_ID} .summary-mini-stat.stage.has-issue{
       border-color:#d3c6ee;background:#f5f1fb;color:#7254a3
@@ -3510,8 +3510,8 @@
       border-radius:6px;background:#faf8fe
     }
     #${TOOL_ID} .batch-action{
-      width:100%;padding:8px 10px;border:0;border-radius:5px;
-      background:#8b5cf6;color:#fff;font-size:12px;font-weight:900;
+      width:100%;padding:8px 10px;border:0;border-radius:6px;
+      background:#8b5cf6;color:#fff;font-size:12px;font-weight:700;
       cursor:pointer
     }
     #${TOOL_ID} .batch-action:hover{filter:brightness(.96)}
@@ -3526,7 +3526,7 @@
     /* v4.11 左侧那块 220px 高的纯文本报告框已废弃：批量结论统一出在右侧「核对结果」
        顶部的结论卡片里（下面的 .batch-report 系列）。 */
     #${TOOL_ID} .batch-report{
-      border:1px solid #c2e7b0;border-radius:8px;background:#fbfef9;
+      border:1px solid #c2e7b0;border-radius:6px;background:#fbfef9;
       overflow:hidden;font-size:12px;line-height:1.55
     }
     #${TOOL_ID} .batch-report.is-stopped{
@@ -3542,13 +3542,13 @@
     #${TOOL_ID} .batch-report.is-stopped .batch-report-head{background:#fdf6ec;border-bottom-color:#f5dab1}
     #${TOOL_ID} .batch-report.is-failed .batch-report-head{background:#fef0f0;border-bottom-color:#fbc4c4}
     #${TOOL_ID} .batch-report-title{
-      min-width:0;font-size:13px;font-weight:900;color:#3f7a24
+      min-width:0;font-size:13px;font-weight:700;color:#3f7a24
     }
     #${TOOL_ID} .batch-report.is-stopped .batch-report-title{color:#9a6b24}
     #${TOOL_ID} .batch-report.is-failed .batch-report-title{color:#c45656}
     #${TOOL_ID} .batch-report-copy{
-      flex:0 0 auto;padding:4px 9px;border:1px solid #c2e7b0;border-radius:5px;
-      background:#fff;color:#529b2e;font-size:11px;font-weight:800;cursor:pointer
+      flex:0 0 auto;padding:4px 9px;border:1px solid #c2e7b0;border-radius:6px;
+      background:#fff;color:#529b2e;font-size:11px;font-weight:700;cursor:pointer
     }
     #${TOOL_ID} .batch-report-copy:hover{background:#f0f9eb}
     #${TOOL_ID} .batch-report-stats{
@@ -3556,10 +3556,10 @@
       gap:6px;padding:9px 10px 0
     }
     #${TOOL_ID} .batch-report-stat{
-      padding:6px 7px;border:1px solid #ebeef5;border-radius:6px;background:#fff
+      padding:6px 7px;border:0;border-radius:6px;background:#fff
     }
     #${TOOL_ID} .batch-report-stat-label{
-      display:block;color:#909399;font-size:10px;font-weight:800;white-space:nowrap
+      display:block;color:#606266;font-size:10px;font-weight:700;white-space:nowrap
     }
     /* v4.15 「已改好·待提交」比原来的两字标签长，四格里容易顶出去 */
     #${TOOL_ID} .batch-report-stat.saved .batch-report-stat-label{
@@ -3567,7 +3567,7 @@
     }
     #${TOOL_ID} .batch-report-stat-value{
       display:block;margin-top:1px;color:#303133;font-size:17px;
-      font-weight:900;line-height:1.15;font-variant-numeric:tabular-nums
+      font-weight:700;line-height:1.15;font-variant-numeric:tabular-nums
     }
     #${TOOL_ID} .batch-report-stat.saved .batch-report-stat-value{color:#529b2e}
     #${TOOL_ID} .batch-report-stat.skipped .batch-report-stat-value{color:#b88230}
@@ -3577,7 +3577,7 @@
       display:flex;flex-direction:column;gap:4px;padding:9px 10px 0
     }
     #${TOOL_ID} .batch-report-note{
-      padding:6px 8px;border-radius:5px;background:#fff;border:1px solid #ebeef5;
+      padding:6px 8px;border-radius:6px;background:#fff;border:1px solid #ebeef5;
       color:#606266;font-size:11.5px;line-height:1.5
     }
     #${TOOL_ID} .batch-report-note.warn{
@@ -3592,7 +3592,7 @@
     #${TOOL_ID} .batch-report-list > summary{
       display:flex;align-items:center;justify-content:space-between;gap:8px;
       padding:7px 9px;background:#f7f8fa;color:#606266;font-size:11.5px;
-      font-weight:800;cursor:pointer;list-style:none;user-select:none
+      font-weight:700;cursor:pointer;list-style:none;user-select:none
     }
     #${TOOL_ID} .batch-report-list > summary::-webkit-details-marker{display:none}
     #${TOOL_ID} .batch-report-list > summary::before{
@@ -3606,7 +3606,7 @@
     }
     #${TOOL_ID} .batch-report-row + .batch-report-row{border-top:1px solid #f2f4f7}
     #${TOOL_ID} .batch-report-row .tag{
-      flex:0 0 auto;padding:0 6px;border-radius:9px;font-size:10px;font-weight:900;color:#fff
+      flex:0 0 auto;padding:0 6px;border-radius:9px;font-size:10px;font-weight:700;color:#fff
     }
     #${TOOL_ID} .batch-report-row.is-saved .tag{background:#67c23a}
     #${TOOL_ID} .batch-report-row.is-skipped .tag{background:#e6a23c}
@@ -3616,10 +3616,10 @@
       font-variant-numeric:tabular-nums;word-break:break-all
     }
     #${TOOL_ID} .batch-report-row .why{
-      flex:1 1 auto;min-width:0;color:#909399;font-size:11px;word-break:break-word
+      flex:1 1 auto;min-width:0;color:#606266;font-size:11px;word-break:break-word
     }
     #${TOOL_ID} .batch-report-row .ms{
-      flex:0 0 auto;color:#c0c4cc;font-size:10px;font-variant-numeric:tabular-nums
+      flex:0 0 auto;color:#909399;font-size:10px;font-variant-numeric:tabular-nums
     }
     #${TOOL_ID} [data-result-section]{
       scroll-margin-top:230px
@@ -3639,7 +3639,7 @@
     #${TOOL_ID} .summary-section.maintenance{
       border-color:#b3d8ff;background:#ecf5ff;color:#337ecc
     }
-    #${TOOL_ID} .summary-section-title{font-weight:800;color:#303133;margin-bottom:4px}
+    #${TOOL_ID} .summary-section-title{font-weight:700;color:#303133;margin-bottom:4px}
     #${TOOL_ID} .summary-row{display:flex;justify-content:space-between;gap:12px}
     #${TOOL_ID} .summary-row + .summary-row{margin-top:2px}
     #${TOOL_ID} .summary-row strong{white-space:nowrap;color:inherit}
@@ -3658,10 +3658,10 @@
     #${TOOL_ID} .summary-attention-icon{
       flex:0 0 auto;width:18px;height:18px;border-radius:50%;
       display:inline-flex;align-items:center;justify-content:center;
-      color:#fff;font-size:11px;font-weight:900
+      color:#fff;font-size:11px;font-weight:700
     }
     #${TOOL_ID} .summary-attention-count{
-      flex:0 0 auto;font-size:14px;font-weight:900;white-space:nowrap
+      flex:0 0 auto;font-size:14px;font-weight:700;white-space:nowrap
     }
     #${TOOL_ID} .summary-attention.danger{
       border-color:#fbc4c4;background:#fef0f0;color:#c45656
@@ -3684,19 +3684,19 @@
     }
     #${TOOL_ID} .summary-attention.alias .summary-attention-icon{background:#5aa897}
     #${TOOL_ID} .summary-quiet-note{
-      margin-top:8px;padding:6px 8px;border-radius:5px;
-      background:#f7f8fa;color:#909399;font-size:11px;line-height:1.5
+      margin-top:8px;padding:6px 8px;border-radius:6px;
+      background:#f7f8fa;color:#606266;font-size:11px;line-height:1.5
     }
 
     #${TOOL_ID} .tool-results{margin-top:10px;display:flex;flex-direction:column;gap:9px}
     #${TOOL_ID} .result-group{
-      border:1px solid #e4e7ed;border-radius:7px;background:#fff;overflow:hidden
+      border:1px solid #e4e7ed;border-radius:6px;background:#fff;overflow:hidden
     }
     #${TOOL_ID} .result-group-header,
     #${TOOL_ID} .result-group > summary{
       display:flex;align-items:center;justify-content:space-between;gap:10px;
       padding:8px 10px;background:#f5f7fa;color:#606266;font-size:12px;
-      font-weight:800;list-style:none;cursor:default
+      font-weight:700;list-style:none;cursor:default
     }
     #${TOOL_ID} .result-group > summary{cursor:pointer;user-select:none}
     #${TOOL_ID} .result-group > summary::-webkit-details-marker{display:none}
@@ -3715,8 +3715,8 @@
     #${TOOL_ID} .result-group.unknown{border-color:#d6e4f0}
     #${TOOL_ID} .result-group.unknown > summary{background:#f3f7fb;color:#4b6b88}
     #${TOOL_ID} .result-group-count{
-      flex:0 0 auto;padding:1px 7px;border-radius:10px;background:rgba(255,255,255,.75);
-      font-size:11px;font-weight:800
+      flex:0 0 auto;padding:1px 7px;border-radius:9px;background:rgba(255,255,255,.75);
+      font-size:11px;font-weight:700
     }
     #${TOOL_ID} .result-group-content{display:flex;flex-direction:column;gap:7px;padding:8px}
     #${TOOL_ID} .result-item{
@@ -3737,7 +3737,7 @@
     #${TOOL_ID} .result-item.unknown:hover{border-color:#9fc3df;background:#f1f7fc}
     #${TOOL_ID} .result-kicker{
       display:inline-block;margin-bottom:5px;padding:1px 6px;border-radius:9px;
-      font-size:10px;font-weight:800
+      font-size:10px;font-weight:700
     }
     #${TOOL_ID} .result-item.missing .result-kicker{background:#f56c6c;color:#fff}
     #${TOOL_ID} .result-item.parse-error .result-kicker{background:#e6a23c;color:#fff}
@@ -3745,13 +3745,13 @@
       background:#409eff;color:#fff
     }
     #${TOOL_ID} .result-item.unknown .result-kicker{background:#dbe9f4;color:#4b6b88}
-    #${TOOL_ID} .result-title{font-weight:800;color:#303133}
+    #${TOOL_ID} .result-title{font-weight:700;color:#303133}
     #${TOOL_ID} .result-detail{margin-top:5px}
     #${TOOL_ID} .result-item.missing .result-detail{color:#c45656}
     #${TOOL_ID} .result-item.parse-error .result-detail{color:#9a6b24}
     #${TOOL_ID} .result-item.maintenance .result-detail{color:#337ecc}
     #${TOOL_ID} .result-item.unknown .result-detail{color:#4b6b88}
-    #${TOOL_ID} .result-note{margin-top:6px;color:#7d8f9f;font-size:11px}
+    #${TOOL_ID} .result-note{margin-top:6px;color:#606266;font-size:11px}
     #${TOOL_ID} .result-item.difference{
       border-color:#fbc4c4;background:#fffafa
     }
@@ -3766,12 +3766,12 @@
     }
     #${TOOL_ID} .difference-line strong{
       display:flex;align-items:center;gap:6px;margin-bottom:5px;
-      font-size:12px;font-weight:900
+      font-size:12px;font-weight:700
     }
     #${TOOL_ID} .difference-line strong::before{
       flex:0 0 auto;width:18px;height:18px;display:inline-flex;
       align-items:center;justify-content:center;border-radius:50%;
-      color:#fff;font-size:11px;font-weight:900
+      color:#fff;font-size:11px;font-weight:700
     }
     #${TOOL_ID} .difference-line.is-missing strong::before{
       content:"缺";background:#f56c6c
@@ -3781,11 +3781,11 @@
     }
 
     #${TOOL_ID} .mapping-module{
-      border:1px solid #b3d8ff;border-radius:7px;background:#f7fbff;overflow:hidden
+      border:1px solid #b3d8ff;border-radius:6px;background:#f7fbff;overflow:hidden
     }
     #${TOOL_ID} .mapping-module-header{
       display:flex;align-items:center;justify-content:space-between;gap:10px;
-      padding:9px 10px;background:#ecf5ff;color:#337ecc;font-size:12px;font-weight:900
+      padding:9px 10px;background:#ecf5ff;color:#337ecc;font-size:12px;font-weight:700
     }
     #${TOOL_ID} .mapping-module-content{
       display:flex;flex-direction:column;gap:8px;padding:8px
@@ -3794,15 +3794,15 @@
       padding:9px;border:1px solid #d9ecff;border-radius:6px;background:#fff
     }
     #${TOOL_ID} .mapping-name{
-      color:#303133;font-size:14px;font-weight:900;word-break:break-all
+      color:#303133;font-size:14px;font-weight:700;word-break:break-all
     }
     #${TOOL_ID} .mapping-meta{
-      margin-top:2px;color:#909399;font-size:11px
+      margin-top:2px;color:#606266;font-size:11px
     }
     #${TOOL_ID} .mapping-search,
     #${TOOL_ID} .mapping-select{
       box-sizing:border-box;width:100%;height:34px;margin-top:7px;
-      padding:0 8px;border:1px solid #dcdfe6;border-radius:5px;background:#fff;
+      padding:0 8px;border:1px solid #dcdfe6;border-radius:6px;background:#fff;
       color:#303133;font-family:inherit;font-size:12px;outline:none
     }
     #${TOOL_ID} .mapping-search:focus,
@@ -3812,19 +3812,19 @@
     }
     #${TOOL_ID} .mapping-action{
       flex:1 1 calc(50% - 3px);padding:7px 8px;border:0;
-      border-radius:5px;color:#fff;font-size:12px;
-      font-weight:800;cursor:pointer
+      border-radius:6px;color:#fff;font-size:12px;
+      font-weight:700;cursor:pointer
     }
     #${TOOL_ID} .mapping-save{background:#409eff}
     #${TOOL_ID} .mapping-ignore{background:#909399}
     #${TOOL_ID} .mapping-ignore-keyword{background:#e6a23c}
     #${TOOL_ID} .mapping-copy{background:#67c23a}
     #${TOOL_ID} .rules-box{
-      border:1px solid #e4e7ed;border-radius:7px;background:#fff;overflow:hidden
+      border:1px solid #e4e7ed;border-radius:6px;background:#fff;overflow:hidden
     }
     #${TOOL_ID} .rules-box > summary{
       padding:8px 10px;background:#f5f7fa;color:#606266;
-      font-size:12px;font-weight:800;cursor:pointer;list-style:none
+      font-size:12px;font-weight:700;cursor:pointer;list-style:none
     }
     #${TOOL_ID} .rules-box > summary::-webkit-details-marker{display:none}
     #${TOOL_ID} .rules-content{padding:8px}
@@ -3842,7 +3842,7 @@
     #${TOOL_ID} .rule-badge{
       flex:0 0 auto;padding:3px 6px;border:1px solid #f3d19e;
       border-radius:4px;background:#fdf6ec;color:#b88230;
-      font-family:inherit;font-size:10px;font-weight:900;
+      font-family:inherit;font-size:10px;font-weight:700;
       line-height:1.25;cursor:pointer
     }
     #${TOOL_ID} .rule-badge:hover{
@@ -3854,28 +3854,28 @@
     #${TOOL_ID} .rule-delete{
       flex:0 0 auto;padding:3px 7px;border:1px solid #fbc4c4;
       border-radius:4px;background:#fef0f0;color:#f56c6c;
-      font-size:10px;font-weight:900;cursor:pointer
+      font-size:10px;font-weight:700;cursor:pointer
     }
     #${TOOL_ID} .rule-delete:hover{
       background:#f56c6c;color:#fff
     }
     #${TOOL_ID} .rule-list-note{
-      margin-bottom:6px;padding:6px 7px;border-radius:5px;
-      background:#f5f7fa;color:#909399;font-size:11px;line-height:1.5
+      margin-bottom:6px;padding:6px 7px;border-radius:6px;
+      background:#f5f7fa;color:#606266;font-size:11px;line-height:1.5
     }
     #${TOOL_ID} .rule-exclusion-label{
-      flex:0 0 92px;color:#606266;font-weight:900
+      flex:0 0 92px;color:#606266;font-weight:700
     }
     #${TOOL_ID} .rule-exclusion-value{
-      min-width:0;flex:1;color:#909399;line-height:1.55
+      min-width:0;flex:1;color:#606266;line-height:1.55
     }
     #${TOOL_ID} .rule-export-actions{
       display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
       gap:7px;margin-top:8px
     }
     #${TOOL_ID} .rule-export{
-      width:100%;padding:8px 6px;border:0;border-radius:5px;
-      color:#fff;font-size:12px;font-weight:800;cursor:pointer
+      width:100%;padding:8px 6px;border:0;border-radius:6px;
+      color:#fff;font-size:12px;font-weight:700;cursor:pointer
     }
     #${TOOL_ID} .rule-export.alias{background:#409eff}
     #${TOOL_ID} .rule-export.ignore{background:#909399}
@@ -3892,7 +3892,7 @@
       background:#faf8fe !important
     }
     td.dime-hazard-cell-parse-error-v3{box-shadow:inset 0 0 0 2px #e6a23c !important;background:#fdf6ec !important}
-    .${MARKER_CLASS}{display:block;margin-top:6px;padding:6px;border-radius:5px;font-size:12px;font-weight:700;line-height:1.45;white-space:normal;word-break:break-word}
+    .${MARKER_CLASS}{display:block;margin-top:6px;padding:6px;border-radius:6px;font-size:12px;font-weight:700;line-height:1.45;white-space:normal;word-break:break-word}
     .${MARKER_CLASS}--difference{
       padding:6px;background:#fff;border:1px solid #fbc4c4;color:#606266
     }
@@ -3948,7 +3948,7 @@
       border-color:#e6a23c;background:#fdf6ec;color:#b88230
     }
     .${AUTO_PANEL_CLASS} .autofill-action{
-      width:100%;margin-top:5px;padding:8px 10px;border:0;border-radius:5px;
+      width:100%;margin-top:5px;padding:8px 10px;border:0;border-radius:6px;
       background:#409eff;color:#fff;font-weight:700;cursor:pointer
     }
     .${AUTO_PANEL_CLASS} .autofill-action:hover{filter:brightness(.95)}
@@ -3972,11 +3972,11 @@
       width:16px;height:16px;flex:0 0 auto;
       display:inline-flex;align-items:center;justify-content:center;
       border-radius:50%;background:#fff;
-      color:#2677c8;font-size:10px;font-weight:900;line-height:1
+      color:#2677c8;font-size:10px;font-weight:700;line-height:1
     }
     #${LAUNCHER_ID} .launcher-text{
       writing-mode:vertical-rl;text-orientation:upright;
-      font-size:12px;font-weight:800;letter-spacing:2px;line-height:1;white-space:nowrap
+      font-size:12px;font-weight:700;letter-spacing:2px;line-height:1;white-space:nowrap
     }
     /* 展开时给页面让出与面板等宽的位置：内容整体被推向另一侧，而不是被面板压住 */
     html.dime-hazard-push-right #app,
@@ -4015,7 +4015,7 @@
     }
     #${TOOL_ID} .tool-splitter::after{
       content:"";position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
-      width:44px;height:3px;border-radius:2px;background:#dcdfe6;
+      width:44px;height:3px;border-radius:4px;background:#dcdfe6;
       transition:background .15s,width .15s
     }
     #${TOOL_ID} .tool-splitter:hover::after,
@@ -4037,10 +4037,10 @@
       display:flex;align-items:center;justify-content:space-between;gap:8px;
       padding:10px 14px 9px;border-bottom:1px solid #ebeef5;background:#fff
     }
-    #${TOOL_ID} .tool-main-title{color:#303133;font-size:13px;font-weight:900}
+    #${TOOL_ID} .tool-main-title{color:#303133;font-size:13px;font-weight:700}
     #${TOOL_ID} .tool-results:empty::before{
       content:"还没有核对结果 —— 点左侧「开始核对」，差异会一条条列在这里。";
-      display:block;padding:40px 22px;color:#c0c4cc;
+      display:block;padding:40px 22px;color:#909399;
       font-size:12px;line-height:1.8;text-align:center
     }
     #${TOOL_ID} .tool-results{
@@ -4061,7 +4061,7 @@
     #${TOOL_ID} .summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
     #${TOOL_ID} .tool-copy-all{
       display:none;width:auto;min-width:0;margin:0;padding:5px 10px;
-      background:#67c23a;border-radius:5px;font-size:11px;font-weight:800
+      background:#67c23a;border-radius:6px;font-size:11px;font-weight:700
     }
     #${TOOL_ID} .tool-toast{margin:8px 14px 0}
     #${TOOL_ID} .tool-side .tool-help{margin-top:0}
@@ -4108,20 +4108,20 @@
       padding:8px 10px;border:1px solid #e4e7ed;border-radius:6px;background:#fafbfc
     }
     #${TOOL_ID} .tool-dock-label{
-      font-size:12px;font-weight:800;color:#606266;margin-right:2px
+      font-size:12px;font-weight:700;color:#606266;margin-right:2px
     }
     #${TOOL_ID} .tool-dock-button{
-      padding:5px 10px;border:1px solid #dcdfe6;border-radius:5px;background:#fff;
+      padding:5px 10px;border:1px solid #dcdfe6;border-radius:6px;background:#fff;
       color:#606266;font-size:12px;font-weight:700;cursor:pointer
     }
     #${TOOL_ID} .tool-dock-button:hover{border-color:#b3d8ff;color:#337ecc}
     #${TOOL_ID} .tool-dock-button.is-active{
       border-color:#409eff;background:#ecf5ff;color:#337ecc
     }
-    #${TOOL_ID} .tool-settings-title{font-size:13px;font-weight:900;color:#303133}
+    #${TOOL_ID} .tool-settings-title{font-size:13px;font-weight:700;color:#303133}
     #${TOOL_ID} .tool-settings-back{
-      padding:5px 11px;border:1px solid #dcdfe6;border-radius:5px;background:#fff;
-      color:#606266;font-size:12px;font-weight:800;cursor:pointer
+      padding:5px 11px;border:1px solid #dcdfe6;border-radius:6px;background:#fff;
+      color:#606266;font-size:12px;font-weight:700;cursor:pointer
     }
     #${TOOL_ID} .tool-settings-back:hover{
       border-color:#b3d8ff;background:#ecf5ff;color:#337ecc
@@ -4131,29 +4131,60 @@
 
     /* 分隔符配置面板 */
     #${TOOL_ID} .separator-field{display:flex;flex-direction:column;gap:7px;padding:10px}
-    #${TOOL_ID} .separator-label{color:#303133;font-size:12px;font-weight:900}
+    #${TOOL_ID} .separator-label{color:#303133;font-size:12px;font-weight:700}
     #${TOOL_ID} .separator-input{
       width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #dcdfe6;
-      border-radius:5px;background:#fff;color:#303133;
+      border-radius:6px;background:#fff;color:#303133;
       font-family:Consolas,"Courier New",monospace;
       font-size:14px;letter-spacing:2px
     }
     #${TOOL_ID} .separator-input:focus{outline:0;border-color:#409eff;box-shadow:0 0 0 2px #d9ecff}
-    #${TOOL_ID} .separator-hint{color:#909399;font-size:11px;line-height:1.6}
+    #${TOOL_ID} .separator-hint{color:#606266;font-size:11px;line-height:1.6}
     #${TOOL_ID} .separator-check{display:flex;align-items:flex-start;gap:6px;color:#606266;font-size:12px;line-height:1.5;cursor:pointer}
     #${TOOL_ID} .separator-check input{margin:2px 0 0}
     #${TOOL_ID} .separator-actions{display:flex;gap:8px;margin-top:2px}
     #${TOOL_ID} .separator-save{
-      padding:7px 14px;border:0;border-radius:5px;background:#409eff;color:#fff;
-      font-size:12px;font-weight:800;cursor:pointer
+      padding:7px 14px;border:0;border-radius:6px;background:#409eff;color:#fff;
+      font-size:12px;font-weight:700;cursor:pointer
     }
     #${TOOL_ID} .separator-reset{
-      padding:7px 14px;border:1px solid #dcdfe6;border-radius:5px;background:#fff;
-      color:#606266;font-size:12px;font-weight:800;cursor:pointer
+      padding:7px 14px;border:1px solid #dcdfe6;border-radius:6px;background:#fff;
+      color:#606266;font-size:12px;font-weight:700;cursor:pointer
     }
     #${TOOL_ID} .separator-preview{
-      margin-top:2px;padding:7px 9px;border-radius:5px;background:#f5f7fa;
+      margin-top:2px;padding:7px 9px;border-radius:6px;background:#f5f7fa;
       color:#606266;font-size:11px;line-height:1.6;word-break:break-all
+    }
+
+    /* ===== v4.18 交互：按下即反馈 / 可聚焦 / 收起与展开走同一条路径 ===== */
+    #${TOOL_ID} .tool-action:active,
+    #${TOOL_ID} .batch-action:active,
+    #${TOOL_ID} .mapping-action:active,
+    #${TOOL_ID} .rule-export:active,
+    #${TOOL_ID} .rule-delete:active,
+    #${TOOL_ID} .tool-mini-run:active,
+    #${TOOL_ID} .tool-header-button:active,
+    #${TOOL_ID} .tool-dock-button:active,
+    #${TOOL_ID} .tool-settings-back:active,
+    #${TOOL_ID} .batch-report-copy:active,
+    #${TOOL_ID} .tool-edge-collapse:active{filter:brightness(.92)}
+    .${AUTO_PANEL_CLASS} .autofill-action:active{filter:brightness(.92)}
+    #${TOOL_ID} button:focus-visible,
+    #${TOOL_ID} summary:focus-visible{
+      outline:2px solid #409eff;outline-offset:1px
+    }
+    #${TOOL_ID}.is-closing{
+      animation:dime-hazard-panel-out .15s cubic-bezier(.4,0,.2,1) forwards;
+      pointer-events:none
+    }
+    #${TOOL_ID}.dock-left.is-closing{animation-name:dime-hazard-panel-out-left}
+    @keyframes dime-hazard-panel-out{
+      from{opacity:1;transform:none}
+      to{opacity:0;transform:translateX(20px)}
+    }
+    @keyframes dime-hazard-panel-out-left{
+      from{opacity:1;transform:none}
+      to{opacity:0;transform:translateX(-20px)}
     }
   `;
 
@@ -8388,8 +8419,10 @@
       );
     }
 
+    /* v4.18：这是为了点「编辑」而做的前置定位，没人看过程；
+       smooth 会边滚边点、每条白等几百毫秒，批量越多越亏。改瞬时。 */
     record.row.scrollIntoView({
-      behavior: "smooth",
+      behavior: "instant",
       block: "center",
       inline: "nearest"
     });
@@ -9760,12 +9793,12 @@
       ".dime-hud-count{margin-top:8px;font-size:22px;font-weight:700;",
       "color:#1f2d3d;font-variant-numeric:tabular-nums;line-height:1.1}",
       ".dime-hud-count small{font-size:12px;color:#909399;font-weight:500}",
-      ".dime-hud-bar{margin-top:8px;height:6px;border-radius:3px;",
+      ".dime-hud-bar{margin-top:8px;height:6px;border-radius:4px;",
       "background:rgba(31,45,61,.08);overflow:hidden}",
       // 进度用 scaleX 而不是 width：width 是布局属性，每次变化都要主线程
       // 重新排版+重绘，主线程被页面重绘占满时进度条会长时间"看不出动"；
       // scaleX 走合成器，主线程再忙也能滑过去。
-      ".dime-hud-bar-fill{height:100%;width:100%;border-radius:3px;",
+      ".dime-hud-bar-fill{height:100%;width:100%;border-radius:4px;",
       "transform:scaleX(0);transform-origin:left center;will-change:transform;",
       "background:linear-gradient(90deg,#8b5cf6,#3b82f6);",
       "transition:transform .35s cubic-bezier(.22,1,.36,1)}",
@@ -9933,7 +9966,7 @@
       "font-variant-numeric:tabular-nums}",
       // v4.15 收尾时如果改动还没提交，这一行要点名说清楚，不能混在灰字里
       ".dime-veil-pipeline.is-warn{margin-top:8px;padding:6px 10px;",
-      "border-radius:8px;background:rgba(230,162,60,.14);",
+      "border-radius:6px;background:rgba(230,162,60,.14);",
       "color:#b06d00;font-size:12px;font-weight:600;line-height:1.5}",
       ".dime-veil-stats{display:flex;gap:16px;justify-content:center;",
       "margin-top:9px;font-size:12px;color:#909399}",
@@ -9966,7 +9999,7 @@
       "align-items:center;gap:5px;font-size:11px;line-height:1.5;color:#6b7280}",
       ".dime-veil-now-detail.is-empty{display:none}",
       ".dime-veil-now-detail .k{flex:none;color:#909399}",
-      ".dime-veil-now-detail .tag{flex:none;padding:1px 7px;border-radius:7px;",
+      ".dime-veil-now-detail .tag{flex:none;padding:1px 7px;border-radius:6px;",
       "background:rgba(59,130,246,.1);color:#3b6fd4;font-weight:600;",
       "white-space:nowrap}",
       ".dime-veil-now-detail .tag.is-stage{background:rgba(34,197,94,.12);",
@@ -10002,7 +10035,7 @@
       ".dime-veil-log::-webkit-scrollbar{width:6px}",
       ".dime-veil-log::-webkit-scrollbar-track{background:transparent}",
       ".dime-veil-log::-webkit-scrollbar-thumb{",
-      "background:rgba(139,92,246,.28);border-radius:3px}",
+      "background:rgba(139,92,246,.28);border-radius:4px}",
       ".dime-veil-log::-webkit-scrollbar-thumb:hover{",
       "background:rgba(139,92,246,.5)}",
       ".dime-veil-row{display:flex;align-items:flex-start;gap:9px;",
@@ -10021,7 +10054,7 @@
       ".dime-veil-row .code{flex:0 1 auto;min-width:0;color:#1f2d3d;",
       "font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;",
       "overflow:hidden;text-overflow:ellipsis}",
-      ".dime-veil-row .kind{flex:none;padding:1px 6px;border-radius:8px;",
+      ".dime-veil-row .kind{flex:none;padding:1px 6px;border-radius:6px;",
       "background:rgba(31,45,61,.05);color:#8b8f96;font-size:10px;font-weight:700}",
       // 结论单独占第二行：改了什么（新增哪几项危害、在岗状态改成什么）才看得清
       ".dime-veil-row .info{margin-top:2px;color:#8b8f96;font-size:11px;",
@@ -10035,7 +10068,7 @@
       ".dime-veil-row.is-failed .mark{color:#f56c6c}",
       ".dime-veil-empty{padding:10px 3px;font-size:12px;color:#c0c4cc}",
       ".dime-veil-stop{pointer-events:auto;margin-left:8px;flex:none;",
-      "padding:8px 18px;border:none;border-radius:10px;cursor:pointer;",
+      "padding:8px 18px;border:none;border-radius:9px;cursor:pointer;",
       "font-size:13px;font-weight:600;color:#fff;",
       "background:linear-gradient(135deg,#8b5cf6,#3b82f6);",
       "box-shadow:0 8px 22px rgba(99,102,241,.32);",
@@ -10045,7 +10078,7 @@
       ".dime-veil-stop:active{transform:translateY(0)}",
       // v4.11 结束态不再自动消失：换成这颗按钮，等人看完点掉
       ".dime-veil-confirm{pointer-events:auto;margin-left:8px;flex:none;",
-      "padding:8px 20px;border:none;border-radius:10px;cursor:pointer;",
+      "padding:8px 20px;border:none;border-radius:9px;cursor:pointer;",
       "font-size:13px;font-weight:700;color:#fff;",
       "background:linear-gradient(135deg,#22c55e,#0ea5e9);",
       "box-shadow:0 8px 22px rgba(34,197,94,.32);",
@@ -13388,15 +13421,36 @@
    * 「−」= 折叠（留在页面里，只留标题条）；「×」= 收走（连标题条也不占版面，
    * 右侧浮现小胶囊叫回来）。内嵌后没有"浮窗位置"要记，只剩这两种状态。
    */
+  let closingTimer = null;
+
   function hideToolPanel() {
     panelOpen = false;
-    tool.style.display = "none";
-    launcher.style.display = "flex";
-    launcher.title = "点击打开套餐危害因素核对工具";
+    /* v4.18：页面让位（.22s 过渡）先起步，面板随后沿停靠侧退场 —— 不再
+       「面板瞬间消失、页面还在滑」。退场动画期间面板仍留在文档里，150ms 后才真正收走。 */
     updatePageReserve();
+    clearTimeout(closingTimer);
+    closingTimer = null;
+    if (!tool.isConnected) {
+      tool.style.display = "none";
+      launcher.style.display = "flex";
+      launcher.title = "点击打开套餐危害因素核对工具";
+      return;
+    }
+    tool.classList.add("is-closing");
+    closingTimer = setTimeout(() => {
+      closingTimer = null;
+      tool.classList.remove("is-closing");
+      tool.style.display = "none";
+      launcher.style.display = "flex";
+      launcher.title = "点击打开套餐危害因素核对工具";
+    }, 150);
   }
 
   function showToolPanel() {
+    /* 退场动画没走完就被叫回来：直接打断，从当前状态重新展开，不等它收完 */
+    clearTimeout(closingTimer);
+    closingTimer = null;
+    tool.classList.remove("is-closing");
     mountTool();
     panelOpen = true;
     tool.style.display = "flex";
@@ -13413,6 +13467,8 @@
   function destroyTool() {
     if (destroyed) return;
     destroyed = true;
+    clearTimeout(closingTimer);
+    closingTimer = null;
     clearTimeout(enhanceTimer);
     dialogObserver?.disconnect();
     mountObserver.disconnect();

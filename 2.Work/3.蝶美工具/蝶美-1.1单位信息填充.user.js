@@ -3414,7 +3414,7 @@
     }
     #${TOOL_ID} .tool-resize-handle::after{
       content:"";position:absolute;right:1px;top:50%;width:3px;height:28px;
-      transform:translateY(-50%);border-radius:3px;background:#c0c4cc;opacity:.42
+      transform:translateY(-50%);border-radius:4px;background:#c0c4cc;opacity:.42
     }
     #${TOOL_ID} .tool-resize-handle:hover::after,
     #${TOOL_ID}.is-resizing .tool-resize-handle::after{
@@ -3422,7 +3422,7 @@
     }
 
     #${TOOL_ID} .tool-help{
-      margin-bottom:10px;border:1px solid #e4e7ed;border-radius:5px;
+      margin-bottom:10px;border:1px solid #e4e7ed;border-radius:6px;
       background:#f5f7fa;overflow:hidden
     }
     #${TOOL_ID} .tool-help summary{
@@ -3447,29 +3447,29 @@
          取 200~300 区间跟窗口联动：1080p 屏约 300px（≈13 行），
          不够用可以自己往下拖（resize:vertical，拖过的高度会记住）。 */
       height:clamp(200px,calc(100vh - 640px),300px);min-height:170px;
-      border:1px solid #dcdfe6;border-radius:5px;outline:none;resize:vertical;
+      border:1px solid #dcdfe6;border-radius:6px;outline:none;resize:vertical;
       font-family:Consolas,"Microsoft YaHei",sans-serif;font-size:13px;line-height:1.65
     }
     #${TOOL_ID} textarea:focus{border-color:#409eff}
     #${TOOL_ID} .tool-buttons{display:flex;gap:8px;margin-top:10px}
     #${TOOL_ID} .tool-action{
-      flex:1;padding:9px;border:0;border-radius:5px;color:#fff;
+      flex:1;padding:9px;border:0;border-radius:6px;color:#fff;
       font-size:14px;cursor:pointer
     }
     #${TOOL_ID} .tool-run{background:#409eff}
     #${TOOL_ID} .tool-clear{background:#909399}
     #${TOOL_ID} button:disabled{opacity:.55;cursor:not-allowed}
     #${TOOL_ID} .tool-status{
-      margin-top:10px;padding:9px;border-radius:5px;
+      margin-top:10px;padding:9px;border-radius:6px;
       background:#f5f7fa;color:#606266;font-size:13px;
       line-height:1.5;white-space:normal;word-break:break-word;
       max-height:150px;overflow:auto
     }
     #${TOOL_ID} .tool-log-head{
-      font-weight:800;line-height:1.45
+      font-weight:700;line-height:1.45
     }
     #${TOOL_ID} .tool-log-note{
-      margin-top:4px;color:#909399;font-size:12px
+      margin-top:4px;color:#606266;font-size:12px
     }
     #${TOOL_ID} .tool-log-error{
       display:block;width:100%;box-sizing:border-box;
@@ -3494,11 +3494,11 @@
 
     .dime-company-label-error-v7718>.el-form-item__label,
     .dime-company-label-error-v7718 .el-form-item__label{
-      color:#f56c6c!important;font-weight:800!important
+      color:#f56c6c!important;font-weight:700!important
     }
     .dime-company-label-pending-v7718>.el-form-item__label,
     .dime-company-label-pending-v7718 .el-form-item__label{
-      color:#f56c6c!important;font-weight:800!important;opacity:1
+      color:#f56c6c!important;font-weight:700!important;opacity:1
     }
 
     #${LAUNCHER_ID}{
@@ -3508,7 +3508,7 @@
       gap:9px;padding:0 16px;border:1px solid #3f8f24;
       border-radius:22px;background:#67c23a;color:#fff;
       box-shadow:0 7px 20px rgba(103,194,58,.38);
-      font-family:"Microsoft YaHei",sans-serif;font-size:15px;font-weight:900;
+      font-family:"Microsoft YaHei",sans-serif;font-size:15px;font-weight:700;
       letter-spacing:.3px;white-space:nowrap;cursor:grab;touch-action:none;
       text-shadow:0 1px 1px rgba(0,0,0,.22);
       transition:box-shadow .16s,background .16s,filter .16s
@@ -3531,8 +3531,17 @@
     #${LAUNCHER_ID} .launcher-icon{
       width:25px;height:25px;display:inline-flex;align-items:center;justify-content:center;
       flex:0 0 auto;border-radius:50%;background:#fff;
-      color:#4b9f2c;font-size:13px;font-weight:900;text-shadow:none;
+      color:#4b9f2c;font-size:13px;font-weight:700;text-shadow:none;
       box-shadow:0 1px 3px rgba(0,0,0,.16)
+    }
+    /* v7.10 按下即反馈 + 键盘可聚焦（原先全靠 :hover，按下瞬间没有任何变化） */
+    #${TOOL_ID} .tool-action:active,
+    #${TOOL_ID} .tool-header-button:active,
+    #${LAUNCHER_ID}:active{filter:brightness(.92)}
+    #${TOOL_ID} button:focus-visible,
+    #${TOOL_ID} summary:focus-visible,
+    #${TOOL_ID} .tool-log-error:focus-visible{
+      outline:2px solid #409eff;outline-offset:1px
     }
   `;
   document.head.appendChild(style);
@@ -3894,8 +3903,10 @@
         ? findFieldItem(fieldConfig)
         : null;
 
+    /* v7.10：这是为了填下一个字段而做的前置定位，没人看过程；
+       smooth 会让每次定位都白等几百毫秒，字段越多越亏。改瞬时。 */
     field?.scrollIntoView({
-      behavior: "smooth",
+      behavior: "instant",
       block: "center"
     });
 
