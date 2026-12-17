@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         发票-1.2订单页面
 // @namespace    https://tampermonkey.net/soa-order-invoice/
-// @version      1.43
+// @version      1.47
 // @description  发票订单页面：优化SOA发票页面的表格布局，此脚本处理的是通过某个订单进入的开票页面。与全局开票脚本互不影响。
 
 // @match        https://checkup-soa3.health-100.cn/*
@@ -301,7 +301,6 @@
   const TRUTH_DETAIL_URL = "/soa/api/v1/invoice/query/detail";
   const SOA_CLIENT_ID = "MN_SOA3";
   const TRUTH_REFRESH_MAX_ROWS = 6;
-  const TRUTH_REFRESH_GAP_MS = 800;
 
   /******************** 2) 状态 ********************/
   let enabled = false;
@@ -323,9 +322,9 @@
   let pendingForceStyle = false;
 
   const sellerTruth = new Map(); // applyCode → 站点真值（销方公司全称）
+  const invoiceRemarks = new Map(); // applyCode → 列表接口里的「备注栏」文本（手动填写）
   let truthHookInstalled = false;
   let soaRegionCode = "XX";
-  let lastTruthRefreshAt = 0;
 
   /* 商品明细：applyCode → { items, at, amount }；items = [{ name, unit, qty, unitPrice, amount }]
      amount = 拉取那次列表上显示的「发票金额」，用来发现「同一张票被改过」。 */
@@ -339,6 +338,11 @@
   let detailRunning = false;
   let detailFailStreak = 0;
   let detailPopTimer = null;
+  let detailAnchorCell = null; // 当前明细浮层对应的金额格（安全区一端）
+  let detailPointer = { x: NaN, y: NaN, t: 0, vx: 0, vy: 0 }; // 最近鼠标点 + 平滑速度（预测锥用）
+  let detailApex = null; // 安全三角顶点：指针最近一次在金额格/浮层里的位置
+  let detailSwitchTimer = null; // 指针停在另一行金额格上的切换倒计时
+  const rowSnapshot = new Map(); // applyCode → 上次旁听到的列表行字段 { seller, customer, taxNo, amount, remark }
 
   /******************** 3) 表格与基础工具 ********************/
   const normText = (value) => (value || "").replace(/\s+/g, " ").trim();
@@ -1223,6 +1227,45 @@
     }
   }
 
+  /* 旁听到的列表行真值（客户名称 / 税号）：站点那套省略组件在数据变化时不一定重画可见文本，
+     快照里拿到新值就把「开票客户」格里的两个 .ellipsis 文案同步过来（空值不覆盖，
+     免得把个人票的占位符擦掉）。 */
+  function setCustomerEllipsisText(node, value) {
+    if (!node || typeof value !== "string" || !value.trim()) return false;
+    const target = normText(value);
+    if (!target || normText(node.textContent) === target) return false;
+    const hadTitle = node.hasAttribute("title");
+    if (node.children && node.children.length) {
+      const textNodes = getMeaningfulTextNodes(node);
+      if (textNodes.length) {
+        textNodes[0].nodeValue = target;
+        for (let index = 1; index < textNodes.length; index += 1) {
+          textNodes[index].nodeValue = "";
+        }
+      } else {
+        node.textContent = target;
+      }
+    } else {
+      node.textContent = target;
+    }
+    if (hadTitle) node.setAttribute("title", target);
+    return true;
+  }
+
+  function syncCustomerCellFromSnapshot(tr, customerIdx, applyCode) {
+    if (!tr || customerIdx === undefined) return false;
+    const snap = rowSnapshot.get(applyCode);
+    if (!snap) return false;
+    const cell = tr.children[customerIdx];
+    if (!cell) return false;
+    const parts = cell.querySelectorAll(":scope > .ellipsis");
+    if (parts.length !== 2) return false;
+    let touched = false;
+    if (setCustomerEllipsisText(parts[0], snap.customer)) touched = true;
+    if (setCustomerEllipsisText(parts[1], snap.taxNo)) touched = true;
+    return touched;
+  }
+
   // 创建人：保留两个原始 div；空姓名通过 CSS 伪元素显示“手工开票”。
   function prepareCreatorCell(td) {
     const divs = td.querySelectorAll(":scope > div");
@@ -1794,6 +1837,7 @@
       cells[customerIdx] &&
       !cells[customerIdx].querySelector("a,button")
     ) {
+      syncCustomerCellFromSnapshot(tr, customerIdx, applyCode);
       prepareCustomerCell(cells[customerIdx]);
       syncTaxCell(tr, customerIdx);
     }
@@ -6741,6 +6785,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       renderDetailPop(pop, applyCode, items);
       positionDetailPop(pop, row.children[amountIdx]);
     }
+
+    // 预览弹窗正开着这一行 → 按新明细 / 新行数据重画票面
+    refreshOpenInvoicePreview(applyCode);
   }
 
   function queueDetailFetch(applyCode) {
@@ -6821,11 +6868,21 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     if (!applyCode) return false;
 
     setDetailCache(applyCode, normalizeDetailItems(data.taxableList), amountAtFetch);
+    // 详情响应也带销方 / 客户 / 税号 / 金额：同步进行快照，免得下一次列表响应又判成改动
+    syncRowSnapshotFromDetail(applyCode, readRowSnapshotPatch(data));
 
     const sellerName =
       typeof data.contractCompanyName === "string" ? data.contractCompanyName : "";
     if (sellerName && sellerTruth.get(applyCode) !== sellerName) {
       sellerTruth.set(applyCode, sellerName);
+      const snap = rowSnapshot.get(applyCode);
+      if (snap && snap.seller && snap.seller !== sellerName) {
+        // 这条是刚拉回来的新明细，快照同步成新销方，别让下一次列表响应又判成一次改动
+        rowSnapshot.set(applyCode, { ...snap, seller: sellerName });
+      }
+      const row = findRowByApplyCode(applyCode);
+      if (row) rowSig.delete(row);
+      refreshOpenInvoicePreview(applyCode);
       scheduleWork(false);
     }
 
@@ -6839,7 +6896,10 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
 
     try {
       // 旁听到的详情没有行上下文，指纹留空；随后渲染那一步会从金额格补记
-      return absorbDetailData(JSON.parse(text).data, null);
+      const data = JSON.parse(text).data;
+      if (!absorbDetailData(data, null)) return false;
+      if (data && typeof data.applyCode === "string") refreshRowHint(data.applyCode);
+      return true;
     } catch (error) {
       return false;
     }
@@ -7015,12 +7075,27 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
         border-radius: var(--tm-r-card);
         box-shadow: var(--tm-shadow-card);
         font: var(--tm-fs-sm)/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-        color: var(--tm-text-1); pointer-events: none;
+        color: var(--tm-text-1);
+        /* 2026-12-17：浮层里多了「发票预览」按钮，鼠标要能移进去点 —— 改成可交互；
+           移出金额格后延迟隐藏，鼠标进浮层就取消（见 mouseout / mouseenter） */
+        pointer-events: auto;
       }
       #${DETAIL_POP_ID} .tm-detail-head {
-        display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+        display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
         padding-bottom: 6px; border-bottom: 1px solid var(--tm-line);
         font-size: var(--tm-fs-sm); font-weight: 600;
+      }
+      #${DETAIL_POP_ID} .tm-detail-preview-btn {
+        margin-left: auto; padding: 1px 9px;
+        border: 1px solid var(--tm-blue-line); border-radius: var(--tm-r-pill);
+        background: var(--tm-blue-weak); color: var(--tm-blue);
+        font: inherit; font-size: var(--tm-fs-xs); font-weight: 500; line-height: 18px;
+        white-space: nowrap; cursor: pointer;
+        transition: border-color var(--tm-dur) var(--tm-ease), color var(--tm-dur) var(--tm-ease),
+                    background var(--tm-dur) var(--tm-ease);
+      }
+      #${DETAIL_POP_ID} .tm-detail-preview-btn:hover {
+        border-color: var(--tm-blue); color: #fff; background: var(--tm-blue);
       }
       #${DETAIL_POP_ID} .tm-detail-head em {
         font-style: normal; font-weight: 400; font-size: var(--tm-fs-xs); color: var(--tm-text-3);
@@ -7064,6 +7139,13 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
 
     pop = document.createElement("div");
     pop.id = DETAIL_POP_ID;
+    // 2026-12-17：不再用固定延迟藏浮层 —— 鼠标离开金额格/浮层后，只要还在
+    // 「安全区 / 安全三角 / 预测锥指向浮层」里就保持；明确走出由 mousemove 立刻隐藏。
+    pop.addEventListener("mouseleave", (event) => {
+      const related = event.relatedTarget;
+      if (related && related.closest && related.closest('td[data-tm-amount="1"]')) return;
+      if (!related) hideDetailPop();
+    });
     document.body.appendChild(pop);
     return pop;
   }
@@ -7085,7 +7167,22 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     headTitle.textContent = "商品明细";
     const headMeta = document.createElement("em");
     headMeta.textContent = items.length ? items.length + " 项" : "";
-    head.append(headTitle, headMeta);
+    if (items.length) {
+      const previewBtn = document.createElement("button");
+      previewBtn.type = "button";
+      previewBtn.className = "tm-detail-preview-btn";
+      previewBtn.textContent = "发票预览";
+      previewBtn.title = "按这一行的数据生成票面样张（可保存 PNG 发给别人）";
+      previewBtn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        hideDetailPop();
+        openInvoicePreview(applyCode);
+      });
+      head.append(headTitle, previewBtn, headMeta);
+    } else {
+      head.append(headTitle, headMeta);
+    }
     pop.appendChild(head);
 
     if (!items.length) {
@@ -7182,8 +7279,156 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       clearTimeout(detailPopTimer);
       detailPopTimer = null;
     }
+    cancelDetailSwitchTimer();
     const pop = document.getElementById(DETAIL_POP_ID);
     if (pop) pop.style.display = "none";
+  }
+
+  /* 2026-12-17：安全区 = 「金额格外接矩形」∪「浮层外接矩形」，各自往外放宽 12px。
+     ⛔ 不能直接取两者并集的大外接矩形：那样鼠标在同一行往左/右移开几百像素仍算在区内，
+        浮层会赖着不消失；把两块分开后，普通横向移走立刻出区。 */
+  function getDetailPopElement() {
+    const pop = document.getElementById(DETAIL_POP_ID);
+    return pop && pop.style.display !== "none" ? pop : null;
+  }
+
+  function isPointInPaddedRect(x, y, rect, pad) {
+    return (
+      x >= rect.left - pad &&
+      x <= rect.right + pad &&
+      y >= rect.top - pad &&
+      y <= rect.bottom + pad
+    );
+  }
+
+  function isPointInDetailKeepZone(x, y) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    const pop = getDetailPopElement();
+    if (!pop) return false;
+    const pad = 12;
+    const popRect = pop.getBoundingClientRect();
+    if (isPointInPaddedRect(x, y, popRect, pad)) return true;
+    const anchor = detailAnchorCell && detailAnchorCell.isConnected ? detailAnchorCell : null;
+    if (!anchor) return false;
+    return isPointInPaddedRect(x, y, anchor.getBoundingClientRect(), pad);
+  }
+
+  /* 预测锥 / 安全三角（参考抖音「预测锥」交互）：
+     mouseout 的坐标不可靠，而且浮层盖住下面几行时，斜着移向浮层必然先经过别的金额格。
+     这里用「离开金额格那一刻的位置 → 浮层朝向金额格的那条边」做安全三角；
+     再按最近鼠标速度往前看 420ms，射线打到浮层（外扩 10px）就继续留着。
+     普通移走（射线打不到浮层、也不在三角/安全区）→ mousemove 里立刻隐藏，不加延迟。 */
+  function pointInTriangle(px, py, a, b, c) {
+    const d1 = (px - b.x) * (a.y - b.y) - (a.x - b.x) * (py - b.y);
+    const d2 = (px - c.x) * (b.y - c.y) - (b.x - c.x) * (py - c.y);
+    const d3 = (px - a.x) * (c.y - a.y) - (c.x - a.x) * (py - a.y);
+    const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+    const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(hasNeg && hasPos);
+  }
+
+  function segmentHitsRect(x1, y1, x2, y2, rect) {
+    let t0 = 0;
+    let t1 = 1;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const clip = (p, q) => {
+      if (p === 0) return q >= 0;
+      const r = q / p;
+      if (p < 0) {
+        if (r > t1) return false;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return false;
+        if (r < t1) t1 = r;
+      }
+      return true;
+    };
+    return (
+      clip(-dx, x1 - rect.left) &&
+      clip(dx, rect.right - x1) &&
+      clip(-dy, y1 - rect.top) &&
+      clip(dy, rect.bottom - y1)
+    );
+  }
+
+  function isPointInDetailSafeTriangle(x, y) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    const pop = getDetailPopElement();
+    const anchor = detailAnchorCell && detailAnchorCell.isConnected ? detailAnchorCell : null;
+    if (!pop || !anchor || !detailApex) return false;
+
+    const cellRect = anchor.getBoundingClientRect();
+    const popRect = pop.getBoundingClientRect();
+    // 底边取浮层朝向金额格的那条真实边（不往外扩，否则三角会缩到够不着浮层）
+    const below = (popRect.top + popRect.bottom) / 2 >= (cellRect.top + cellRect.bottom) / 2;
+    const p1 = below
+      ? { x: popRect.left, y: popRect.top }
+      : { x: popRect.left, y: popRect.bottom };
+    const p2 = below
+      ? { x: popRect.right, y: popRect.top }
+      : { x: popRect.right, y: popRect.bottom };
+    return pointInTriangle(x, y, detailApex, p1, p2);
+  }
+
+  function isPointTowardDetailPop(x, y) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    const pop = getDetailPopElement();
+    if (!pop) return false;
+    const speed = Math.hypot(detailPointer.vx || 0, detailPointer.vy || 0);
+    if (speed < 0.02) return false;
+
+    const rect = pop.getBoundingClientRect();
+    const pad = 10;
+    const target = {
+      left: rect.left - pad,
+      top: rect.top - pad,
+      right: rect.right + pad,
+      bottom: rect.bottom + pad
+    };
+    const lookMs = 420;
+    return segmentHitsRect(
+      x,
+      y,
+      x + detailPointer.vx * lookMs,
+      y + detailPointer.vy * lookMs,
+      target
+    );
+  }
+
+  function shouldHoldDetailPop(x, y) {
+    return (
+      isPointInDetailKeepZone(x, y) ||
+      isPointInDetailSafeTriangle(x, y) ||
+      isPointTowardDetailPop(x, y)
+    );
+  }
+
+  function trackDetailPointer(x, y) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const now = performance.now();
+    const pointer = detailPointer;
+    if (Number.isFinite(pointer.x) && Number.isFinite(pointer.y)) {
+      const dt = now - pointer.t;
+      if (dt > 0 && dt <= 200) {
+        const nvx = (x - pointer.x) / dt;
+        const nvy = (y - pointer.y) / dt;
+        pointer.vx = pointer.vx * 0.4 + nvx * 0.6;
+        pointer.vy = pointer.vy * 0.4 + nvy * 0.6;
+      } else if (dt > 200) {
+        pointer.vx = 0;
+        pointer.vy = 0;
+      }
+    }
+    pointer.x = x;
+    pointer.y = y;
+    pointer.t = now;
+  }
+
+  function cancelDetailSwitchTimer() {
+    if (!detailSwitchTimer) return;
+    clearTimeout(detailSwitchTimer);
+    detailSwitchTimer = null;
   }
 
   function showDetailPop(cell) {
@@ -7191,6 +7436,23 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const applyCode = tr ? getRowApplyCode(tr) : "";
     if (!applyCode) return;
 
+    detailAnchorCell = cell;
+    {
+      const rect = cell.getBoundingClientRect();
+      const pointer = detailPointer;
+      if (
+        pointer &&
+        Number.isFinite(pointer.x) &&
+        pointer.x >= rect.left &&
+        pointer.x <= rect.right &&
+        pointer.y >= rect.top &&
+        pointer.y <= rect.bottom
+      ) {
+        detailApex = { x: pointer.x, y: pointer.y };
+      } else {
+        detailApex = { x: rect.right - 12, y: rect.top + rect.height / 2 };
+      }
+    }
     const pop = ensureDetailPop();
     const items = getCachedDetail(applyCode);
 
@@ -7223,9 +7485,45 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     (event) => {
       if (!enabled) return;
 
-      const cell = event.target?.closest?.('td[data-tm-amount="1"]');
+      const target = event.target;
+      const pop = getDetailPopElement();
+      if (pop && target && pop.contains(target)) {
+        cancelDetailSwitchTimer();
+        return;
+      }
+
+      const cell = target?.closest?.('td[data-tm-amount="1"]');
       if (!cell) return;
       if (event.relatedTarget && cell.contains(event.relatedTarget)) return;
+
+      const trNow = cell.closest("tr");
+      const codeNow = trNow ? getRowApplyCode(trNow) : "";
+
+      // 同一张票的浮层还开着（从浮层或安全三角挪回金额格）→ 保持当前浮层，别藏了再弹一次
+      if (pop && pop.dataset.applyCode === codeNow) {
+        cancelDetailSwitchTimer();
+        return;
+      }
+
+      if (pop) {
+        // 当前浮层开着、指针路径经过别的行的金额格（浮层盖住了下面几行）：
+        // ⛔ 不能一 mouseover 就藏当前浮层（一瞬间就点不到「发票预览」了），
+        //    先让它保持；只有指针真的停在这一格满 220ms 才切到新行。
+        //    如果 220ms 内走到浮层上，mouseover/mousemove 会把倒计时取消。
+        cancelDetailSwitchTimer();
+        detailSwitchTimer = setTimeout(() => {
+          detailSwitchTimer = null;
+          if (!enabled) return;
+          const el = document.elementFromPoint(detailPointer.x, detailPointer.y);
+          if (!el) return;
+          const popNow = getDetailPopElement();
+          if (popNow && popNow.contains(el)) return;
+          if (el.closest?.('td[data-tm-amount="1"]') !== cell) return;
+          hideDetailPop();
+          if (cell.isConnected) showDetailPop(cell);
+        }, 220);
+        return;
+      }
 
       hideDetailPop();
       detailPopTimer = setTimeout(() => {
@@ -7241,7 +7539,52 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     (event) => {
       const cell = event.target?.closest?.('td[data-tm-amount="1"]');
       if (!cell) return;
-      if (event.relatedTarget && cell.contains(event.relatedTarget)) return;
+      const related = event.relatedTarget;
+      if (related && cell.contains(related)) return;
+      // 鼠标挪到浮层里的「发票预览」按钮上 → 别藏
+      const pop = getDetailPopElement();
+      if (pop && related && pop.contains(related)) return;
+      // 还在 220ms 等弹出就离开金额格 → 取消，别在鼠标走了之后才弹
+      if (!pop) {
+        if (detailPopTimer) {
+          clearTimeout(detailPopTimer);
+          detailPopTimer = null;
+        }
+        return;
+      }
+      // 浮层开着：离开窗口才在这里藏；mouseout 的坐标不可靠，而且可能先于 mousemove，
+      // 其余一律交给 mousemove 的「安全区 / 安全三角 / 预测锥」判定。
+      if (!related) hideDetailPop();
+    },
+    true
+  );
+
+  // 跟踪鼠标轨迹；浮层开着时按「安全区 + 安全三角 + 预测锥」决定保持还是立刻隐藏
+  document.addEventListener(
+    "mousemove",
+    (event) => {
+      const x = event.clientX;
+      const y = event.clientY;
+      trackDetailPointer(x, y);
+      if (!enabled) return;
+
+      const pop = getDetailPopElement();
+      if (!pop) return;
+
+      const anchor = detailAnchorCell && detailAnchorCell.isConnected ? detailAnchorCell : null;
+      if (anchor) {
+        const rect = anchor.getBoundingClientRect();
+        if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+          detailApex = { x, y };
+          cancelDetailSwitchTimer();
+        }
+      }
+      if (event.target && pop.contains(event.target)) {
+        detailApex = { x, y };
+        cancelDetailSwitchTimer();
+      }
+
+      if (shouldHoldDetailPop(x, y)) return;
       hideDetailPop();
     },
     true
@@ -7249,6 +7592,829 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
 
   window.addEventListener("scroll", hideDetailPop, true);
   window.addEventListener("resize", hideDetailPop, true);
+
+  /******************** 8.8) 发票预览（样张）：明细浮层「发票预览」→ 弹窗 + 保存 PNG ********************/
+  /* 2026-12-17 新增（用户选的方案 2 + 参考图样式）：
+     需求：把一行发票按「电子发票（普通发票）样张」的票面排出来，能直接截图或存 PNG 发给别人核对。
+     口径：
+       · 购方名称 + 税号、销方名称、商品明细（名称/单位/数量/单价/金额）取页面与详情接口的真实数据；
+       · 销方全称优先 sellerTruth（详情响应 contractCompanyName），没有再用文案替换表反查全称；
+       · 发票号码 / 开票日期 / 销售方税号 / 税率 / 税额 / 开票人 页面与接口都没有 → 留空或「—」，
+         绝不编造；标题带「（样张）」+ 斜水印 + 页脚声明，避免被当成正式发票；
+       · 票面用 Canvas 2D 直接画（不引第三方库、不走 CDN）：同一张 canvas 既显示在弹窗里，
+         也用来「保存 PNG / 复制图片」。 */
+
+  const PREVIEW_MODAL_ID = DETAIL_POP_ID + "-preview";
+  const PREVIEW_W = 1200;
+  const PREVIEW_FONT =
+    '"Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif';
+  const PREVIEW_SERIF = '"SimSun", "Songti SC", "Noto Serif CJK SC", serif';
+  const PREVIEW_INK = "#3b2f22";
+  const PREVIEW_BROWN = "#8b6b45";
+  const PREVIEW_MUTED = "#8a7a66";
+  const PREVIEW_LINE = "#b9a685";
+  const PREVIEW_PAPER = "#fdfbf6";
+  const PREVIEW_DEFAULT_STATUS = "样张仅供核对，非正式发票，不作为报销凭证";
+  let previewCurrent = null; // { canvas, fileName, applyCode }
+
+  /* 金额 → 人民币大写（壹仟叁佰圆整）。纯函数，不依赖本地化接口；0 → 零圆整。 */
+  function toChineseUpperAmount(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return "";
+    const negative = num < 0;
+    const cents = Math.round(Math.abs(num) * 100);
+    if (cents === 0) return "零圆整";
+
+    const digits = "零壹贰叁肆伍陆柒捌玖";
+    const units = ["", "拾", "佰", "仟"];
+    const bigUnits = ["", "万", "亿", "兆"];
+    let integer = Math.floor(cents / 100);
+    const jiao = Math.floor((cents % 100) / 10);
+    const fen = cents % 10;
+
+    let intText = "";
+    if (integer > 0) {
+      const groups = [];
+      while (integer > 0) {
+        groups.push(integer % 10000);
+        integer = Math.floor(integer / 10000);
+      }
+      let started = false;
+      for (let g = groups.length - 1; g >= 0; g -= 1) {
+        const group = groups[g];
+        if (group === 0) continue;
+        let text = "";
+        let innerZero = false;
+        for (let i = 3; i >= 0; i -= 1) {
+          const d = Math.floor(group / Math.pow(10, i)) % 10;
+          if (d === 0) {
+            if (text) innerZero = true;
+            continue;
+          }
+          if (innerZero) {
+            text += "零";
+            innerZero = false;
+          }
+          text += digits[d] + units[i];
+        }
+        if (started && group < 1000) text = "零" + text;
+        intText += text + bigUnits[g];
+        started = true;
+      }
+      intText += "圆";
+    }
+
+    let fracText = "";
+    if (jiao === 0 && fen === 0) {
+      fracText = "整";
+    } else {
+      if (jiao > 0) fracText += digits[jiao] + "角";
+      else if (intText) fracText += "零";
+      if (fen > 0) fracText += digits[fen] + "分";
+      else fracText += "整";
+    }
+    return (negative ? "负" : "") + intText + fracText;
+  }
+
+  function formatPreviewMoney(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return "";
+    return num.toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+  }
+
+  /* 画布换行：逐字符量宽，CJK 不分词正好合适；超过 maxLines 打省略号。
+     保留原文的换行（备注栏多行文本按行排版），只把行内连续空白压成一个空格。 */
+  function wrapPreviewLines(ctx, text, maxWidth, maxLines) {
+    const raw = String(text == null ? "" : text).replace(/\r\n?/g, "\n").trim();
+    if (!raw) return [];
+    const lines = [];
+    for (const paragraph of raw.split("\n")) {
+      const clean = paragraph.replace(/[ \t]+/g, " ").trim();
+      if (!clean) continue;
+      let line = "";
+      for (const ch of clean) {
+        const next = line + ch;
+        if (line && ctx.measureText(next).width > maxWidth) {
+          lines.push(line);
+          line = ch;
+        } else {
+          line = next;
+        }
+      }
+      if (line) lines.push(line);
+    }
+    if (maxLines && lines.length > maxLines) {
+      lines.length = maxLines;
+      let last = lines[maxLines - 1];
+      while (last && ctx.measureText(last + "…").width > maxWidth) {
+        last = last.slice(0, -1);
+      }
+      lines[maxLines - 1] = last + "…";
+    }
+    return lines;
+  }
+
+  /* 销方全称：sellerTruth 最准；跨会话缓存后 map 为空时，用文案替换表从简称反查回全称。 */
+  function resolveSellerFullName(applyCode, shownSeller) {
+    const truth = sellerTruth.get(applyCode);
+    if (truth) return truth;
+    const shown = normText(shownSeller);
+    if (!shown) return "";
+    let best = "";
+    Object.entries(TEXT_REPLACE).forEach(([source, target]) => {
+      if (!source || !target) return;
+      if (normText(target) === shown && normText(source).length > best.length) {
+        best = normText(source);
+      }
+    });
+    return best || shown;
+  }
+
+  /* 销方默认备注（开票备注栏固定带出的销方地址/电话/开户行/账号）。
+     ⚠️ 只给下面这两家已知销方套默认值；长垣等其他门诊部不硬套（否则地址、账号会张冠李戴）。
+     ⚠️ 高新门诊部要先匹配，别被「门诊部」误命中。 */
+  const SELLER_DEFAULT_REMARKS = [
+    {
+      match: ["新乡美年大健康管理有限公司高新门诊部", "高新（玫瑰园）"],
+      text:
+        "销售方地址:新乡市高新区化工路与牧野路交叉口西北角清韵花园（南区）3号楼; 电话:03735925777;\n" +
+        "销方开户银行:中国工商银行股份有限公司新乡新区支行; 银行账号:1704020209200169171;",
+    },
+    {
+      match: ["新乡美年大健康管理有限公司门诊部", "门诊部（宝龙）"],
+      text:
+        "销售方地址:新乡市红旗区辉龙阳光城怡苑11号楼; 电话:0373-5925777;\n" +
+        "销方开户银行:中国工商银行股份有限公司新乡新区支行; 银行账号:1704020219200018511",
+    },
+  ];
+
+  function getSellerDefaultRemark(sellerName) {
+    const name = normText(sellerName);
+    if (!name) return "";
+    const hit = SELLER_DEFAULT_REMARKS.find((entry) =>
+      entry.match.some((alias) => name === alias || name.includes(alias))
+    );
+    return hit ? hit.text : "";
+  }
+
+  /* 备注栏 = 销方默认内容 + 手动填写的备注（列表接口 remark；没有就只显示默认内容）。 */
+  function buildPreviewRemark(applyCode, sellerName) {
+    const parts = [];
+    const fallback = getSellerDefaultRemark(sellerName);
+    if (fallback) parts.push(fallback);
+    const manual = String(invoiceRemarks.get(applyCode) || "")
+      .replace(/\r\n?/g, "\n")
+      .trim();
+    if (manual) parts.push(manual);
+    return parts.join("\n");
+  }
+
+  /* 直接从行 DOM 读购方 / 申请单号（不像 collectInvoiceRows 那样要求行里有下载链接）。 */
+  function readPreviewRow(applyCode) {
+    const tableRoot = observedTableRoot || document.querySelector(TABLE_SELECTOR);
+    if (!tableRoot) return {};
+    const row =
+      findRowByApplyCode(applyCode) ||
+      getBodyRows(tableRoot).find((tr) => getRowApplyCode(tr) === applyCode);
+    if (!row) return {};
+    const indexMap = getHeaderIndexMap(tableRoot);
+    const sellerIdx = indexMap.get("销方公司");
+    const customerIdx = indexMap.get("开票客户");
+    const applyNoIdx =
+      indexMap.get("申请单号") !== undefined
+        ? indexMap.get("申请单号")
+        : indexMap.get("申请单");
+    return {
+      seller:
+        sellerIdx !== undefined ? normText(row.children[sellerIdx]?.innerText) : "",
+      applyNo:
+        applyNoIdx !== undefined ? normText(row.children[applyNoIdx]?.innerText) : "",
+      ...getCustomerOfRow(customerIdx !== undefined ? row.children[customerIdx] : null),
+    };
+  }
+
+  function collectInvoicePreviewData(applyCode, items) {
+    const row = readPreviewRow(applyCode);
+    const total = (items || []).reduce(
+      (sum, item) => sum + (Number.isFinite(item.amount) ? item.amount : 0),
+      0
+    );
+    const sellerName = resolveSellerFullName(applyCode, row.seller || "");
+    return {
+      applyCode,
+      applyNo: row.applyNo || "",
+      buyerName: row.customer || "",
+      buyerTaxNo: row.customerCode || "",
+      sellerName,
+      // 销售方税号、发票号码、开票日期、税率、税额、开票人：页面/接口都没有，留空或画「—」
+      sellerTaxNo: "",
+      items: items || [],
+      totalAmount: total,
+      // 备注栏 = 销方默认地址电话/开户行账号 + 列表接口里手动填写的 remark
+      remark: buildPreviewRemark(applyCode, sellerName),
+    };
+  }
+
+  function buildPreviewFileName(data) {
+    const who = data.buyerName || data.applyNo || data.applyCode || "发票";
+    const money = formatPreviewMoney(data.totalAmount).replace(/,/g, "");
+    const parts = ["发票预览", who];
+    if (money) parts.push(money + "元");
+    if (data.applyNo && data.applyNo !== who) parts.push("申请单" + data.applyNo);
+    const safe = parts
+      .join("_")
+      .replace(/[\\/:*?"<>|\r\n]+/g, "_")
+      .replace(/\s+/g, "")
+      .slice(0, 120);
+    return safe + ".png";
+  }
+
+  /* 把一行数据画成票面样张（逻辑坐标 1200×H，固定 2x 放大，导出 PNG 清晰又不至于太大） */
+  function renderInvoicePreviewCanvas(canvas, data) {
+    const W = PREVIEW_W;
+    const PAD = 34;
+    const X0 = PAD;
+    const X1 = W - PAD;
+    const CW = X1 - X0;
+    const bodyFont = "15px " + PREVIEW_FONT;
+    const measure = document.createElement("canvas").getContext("2d");
+    measure.font = bodyFont;
+
+    const infoTop = 112;
+    const half = CW / 2;
+    const labelCol = 34;
+    const infoTextW = half - labelCol - 24;
+
+    const buyerNameLines = wrapPreviewLines(
+      measure,
+      "名称：" + (data.buyerName || ""),
+      infoTextW,
+      3
+    );
+    const buyerTaxLines = wrapPreviewLines(
+      measure,
+      "统一社会信用代码/纳税人识别号：" + (data.buyerTaxNo || ""),
+      infoTextW,
+      3
+    );
+    const sellerNameLines = wrapPreviewLines(
+      measure,
+      "名称：" + (data.sellerName || ""),
+      infoTextW,
+      3
+    );
+    const sellerTaxLines = wrapPreviewLines(
+      measure,
+      "统一社会信用代码/纳税人识别号：" + (data.sellerTaxNo || ""),
+      infoTextW,
+      3
+    );
+    const lineH = 22;
+    const blockHeight = (lines) => (lines.length ? lines.length * lineH : 0);
+    const buyerH = blockHeight(buyerNameLines) + 2 + blockHeight(buyerTaxLines);
+    const sellerH = blockHeight(sellerNameLines) + 2 + blockHeight(sellerTaxLines);
+    const infoH = Math.max(92, Math.max(buyerH, sellerH) + 28);
+
+    // 明细表列宽（总和 = CW = 1132）
+    const colW = [360, 120, 76, 76, 110, 130, 130, 130];
+    const colX = [X0];
+    for (let i = 0; i < colW.length; i += 1) colX.push(colX[i] + colW[i]);
+    const colCenter = (i) => colX[i] + colW[i] / 2;
+
+    const tableTop = infoTop + infoH + 6;
+    const headH = 38;
+    const items = data.items || [];
+    const itemLayouts = items.map((item) => {
+      measure.font = bodyFont;
+      const lines = wrapPreviewLines(measure, item.name || "—", colW[0] - 20, 4);
+      return {
+        item,
+        lines: lines.length ? lines : ["—"],
+        rawH: Math.max(40, (lines.length || 1) * lineH + 16),
+      };
+    });
+    const rowsTotalH = itemLayouts.reduce((sum, entry) => sum + entry.rawH, 0);
+    const bodyH = Math.max(210, rowsTotalH);
+
+    const totalH = 40;
+    const grandH = 42;
+    measure.font = bodyFont;
+    // 备注 = 销方默认内容 + 手动备注，行数不封顶（原来只留 2 行会把手动内容截掉）
+    const remarkLines = wrapPreviewLines(
+      measure,
+      data.remark || "",
+      CW - labelCol - 26,
+      0
+    );
+    const remarkH = Math.max(
+      64,
+      (remarkLines.length || 1) * lineH + 26
+    );
+
+    const totalTop = tableTop + headH + bodyH;
+    const grandTop = totalTop + totalH;
+    const remarkTop = grandTop + grandH;
+    const tableBottom = remarkTop + remarkH;
+    const footerY = tableBottom + 36;
+    const H = Math.ceil(footerY + 28);
+
+    const scale = 2;
+    canvas.width = Math.round(W * scale);
+    canvas.height = Math.round(H * scale);
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.textBaseline = "alphabetic";
+
+    // 纸面 + 外框
+    ctx.fillStyle = PREVIEW_PAPER;
+    ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = "#cfc6b6";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(8.5, 8.5, W - 17, H - 17);
+
+    const strokeBox = (x, y, w, h, color) => {
+      ctx.strokeStyle = color || PREVIEW_LINE;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(Math.round(x) + 0.5, Math.round(y) + 0.5, Math.round(w), Math.round(h));
+    };
+    const hLine = (x1, x2, y, color, width) => {
+      ctx.strokeStyle = color || PREVIEW_LINE;
+      ctx.lineWidth = width || 1;
+      ctx.beginPath();
+      ctx.moveTo(x1, Math.round(y) + (width === 2 ? 0 : 0.5));
+      ctx.lineTo(x2, Math.round(y) + (width === 2 ? 0 : 0.5));
+      ctx.stroke();
+    };
+    const vLine = (x, y1, y2, color) => {
+      ctx.strokeStyle = color || PREVIEW_LINE;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(x) + 0.5, y1);
+      ctx.lineTo(Math.round(x) + 0.5, y2);
+      ctx.stroke();
+    };
+
+    // 标题：电子发票(普通发票)（样张）+ 下划线
+    ctx.textAlign = "left";
+    ctx.font = "500 36px " + PREVIEW_SERIF;
+    const titleMain = "电子发票(普通发票)";
+    const titleMainW = ctx.measureText(titleMain).width;
+    ctx.font = "600 27px " + PREVIEW_FONT;
+    const titleTag = "（样张）";
+    const titleTagW = ctx.measureText(titleTag).width;
+    const titleX = (W - titleMainW - titleTagW - 4) / 2;
+    ctx.font = "500 36px " + PREVIEW_SERIF;
+    ctx.fillStyle = PREVIEW_BROWN;
+    ctx.fillText(titleMain, titleX, 74);
+    ctx.font = "600 27px " + PREVIEW_FONT;
+    ctx.fillStyle = "#c0392b";
+    ctx.fillText(titleTag, titleX + titleMainW + 4, 74);
+    const ulHalf = Math.min(230, (titleMainW + titleTagW) / 2 + 12);
+    hLine(W / 2 - ulHalf, W / 2 + ulHalf, 90, PREVIEW_BROWN, 2);
+
+    // 右上：发票号码 / 开票日期（未生成 → 留空）；页码
+    ctx.font = bodyFont;
+    ctx.fillStyle = PREVIEW_MUTED;
+    ctx.textAlign = "right";
+    ctx.fillText("发票号码：", X1 - 96, 44);
+    ctx.fillText("开票日期：", X1 - 96, 72);
+    ctx.fillText("共1页 第1页", X1, infoTop - 10);
+
+    // 购买方 / 销售方信息
+    strokeBox(X0, infoTop, CW, infoH);
+    vLine(X0 + labelCol, infoTop, infoTop + infoH);
+    vLine(X0 + half, infoTop, infoTop + infoH);
+    vLine(X0 + half + labelCol, infoTop, infoTop + infoH);
+
+    const drawVerticalLabel = (text, cx, cy, color) => {
+      const chars = [...text];
+      const pitch = 18;
+      ctx.font = bodyFont;
+      ctx.fillStyle = color || PREVIEW_BROWN;
+      ctx.textAlign = "center";
+      const startY = cy - ((chars.length - 1) * pitch) / 2 + 5;
+      chars.forEach((ch, index) => {
+        ctx.fillText(ch, cx, startY + index * pitch);
+      });
+    };
+    drawVerticalLabel("购买方信息", X0 + labelCol / 2, infoTop + infoH / 2);
+    drawVerticalLabel("销售方信息", X0 + half + labelCol / 2, infoTop + infoH / 2);
+
+    const drawInfoBlock = (x, top, nameLines, taxLines) => {
+      ctx.font = bodyFont;
+      ctx.fillStyle = PREVIEW_INK;
+      ctx.textAlign = "left";
+      let y = top + 26;
+      nameLines.forEach((line) => {
+        ctx.fillText(line, x, y);
+        y += lineH;
+      });
+      y += 2;
+      taxLines.forEach((line) => {
+        ctx.fillText(line, x, y);
+        y += lineH;
+      });
+    };
+    drawInfoBlock(X0 + labelCol + 12, infoTop, buyerNameLines, buyerTaxLines);
+    drawInfoBlock(X0 + half + labelCol + 12, infoTop, sellerNameLines, sellerTaxLines);
+
+    // 明细表
+    strokeBox(X0, tableTop, CW, tableBottom - tableTop);
+    hLine(X0, X1, tableTop + headH, "#e4dacb");
+    ctx.font = bodyFont;
+    ctx.fillStyle = PREVIEW_BROWN;
+    ctx.textAlign = "center";
+    const headLabels = [
+      "项目名称",
+      "规格型号",
+      "单位",
+      "数量",
+      "单价",
+      "金额",
+      "税率/征收率",
+      "税额",
+    ];
+    headLabels.forEach((label, index) => {
+      ctx.fillText(label, colCenter(index), tableTop + headH / 2 + 5);
+    });
+
+    let y = tableTop + headH;
+    const bodyTop = y;
+    ctx.fillStyle = PREVIEW_INK;
+    itemLayouts.forEach((entry) => {
+      const { item, lines, rawH } = entry;
+      ctx.font = bodyFont;
+      ctx.textAlign = "left";
+      const firstY = y + (rawH - lines.length * lineH) / 2 + 15;
+      lines.forEach((line, index) => {
+        ctx.fillText(line, colX[0] + 10, firstY + index * lineH);
+      });
+      ctx.textAlign = "center";
+      const midY = y + rawH / 2 + 5;
+      const unitText = item.unit ? item.unit : "—";
+      const qtyText =
+        item.qty === null || item.qty === undefined ? "—" : formatQty(item.qty);
+      const priceText =
+        item.unitPrice === null || item.unitPrice === undefined
+          ? "—"
+          : formatPreviewMoney(item.unitPrice);
+      const amountText = Number.isFinite(item.amount)
+        ? formatPreviewMoney(item.amount)
+        : "—";
+      ctx.fillStyle = PREVIEW_INK;
+      ctx.fillText(unitText, colCenter(2), midY);
+      ctx.fillText(qtyText, colCenter(3), midY);
+      ctx.fillText(priceText, colCenter(4), midY);
+      ctx.fillText(amountText, colCenter(5), midY);
+      // 税率 / 税额接口不提供 → 画「—」，不猜「免税」
+      ctx.fillStyle = PREVIEW_MUTED;
+      ctx.fillText("—", colCenter(6), midY);
+      ctx.fillText("—", colCenter(7), midY);
+      ctx.fillStyle = PREVIEW_INK;
+      y += rawH;
+    });
+    if (!itemLayouts.length) {
+      ctx.font = bodyFont;
+      ctx.fillStyle = PREVIEW_MUTED;
+      ctx.textAlign = "center";
+      ctx.fillText("（无商品明细）", X0 + CW / 2, bodyTop + bodyH / 2 + 5);
+    }
+
+    // 合计
+    hLine(X0, X1, totalTop);
+    ctx.font = bodyFont;
+    ctx.fillStyle = PREVIEW_BROWN;
+    ctx.textAlign = "center";
+    ctx.fillText("合　计", X0 + 120, totalTop + totalH / 2 + 5);
+    ctx.fillStyle = PREVIEW_INK;
+    ctx.textAlign = "right";
+    ctx.fillText(
+      "¥" + formatPreviewMoney(data.totalAmount),
+      colX[6] - 18,
+      totalTop + totalH / 2 + 5
+    );
+    ctx.fillStyle = PREVIEW_MUTED;
+    ctx.fillText("—", X1 - 18, totalTop + totalH / 2 + 5);
+
+    // 价税合计（大写 / 小写）
+    hLine(X0, X1, grandTop);
+    vLine(X0 + 270, grandTop, remarkTop);
+    ctx.fillStyle = PREVIEW_BROWN;
+    ctx.font = bodyFont;
+    ctx.textAlign = "center";
+    ctx.fillText("价税合计（大写）", X0 + 135, grandTop + grandH / 2 + 5);
+
+    const upperText = toChineseUpperAmount(data.totalAmount);
+    ctx.textAlign = "left";
+    ctx.fillStyle = PREVIEW_INK;
+    ctx.font = bodyFont;
+    const upperFont =
+      ctx.measureText(upperText).width > 600
+        ? "13px " + PREVIEW_FONT
+        : "15px " + PREVIEW_FONT;
+    ctx.font = upperFont;
+    ctx.fillText(upperText, X0 + 270 + 14, grandTop + grandH / 2 + 5);
+
+    ctx.font = bodyFont;
+    ctx.fillStyle = PREVIEW_MUTED;
+    ctx.fillText("（小写）", X1 - 240, grandTop + grandH / 2 + 5);
+    ctx.fillStyle = PREVIEW_INK;
+    ctx.textAlign = "right";
+    ctx.fillText(
+      "¥" + formatPreviewMoney(data.totalAmount),
+      X1 - 18,
+      grandTop + grandH / 2 + 5
+    );
+
+    // 备注
+    hLine(X0, X1, remarkTop);
+    vLine(X0 + labelCol, remarkTop, tableBottom);
+    drawVerticalLabel("备注", X0 + labelCol / 2, remarkTop + remarkH / 2);
+    ctx.font = bodyFont;
+    ctx.fillStyle = PREVIEW_INK;
+    ctx.textAlign = "left";
+    remarkLines.forEach((line, index) => {
+      ctx.fillText(line, X0 + labelCol + 14, remarkTop + 26 + index * lineH);
+    });
+
+    // 开票人（未生成 → 留空）+ 页脚声明
+    ctx.font = bodyFont;
+    ctx.fillStyle = PREVIEW_BROWN;
+    ctx.textAlign = "left";
+    ctx.fillText("开票人：", X0 + 46, footerY);
+    ctx.font = "13px " + PREVIEW_FONT;
+    ctx.fillStyle = PREVIEW_MUTED;
+    ctx.textAlign = "right";
+    ctx.fillText("预览样张 · 非正式发票，仅作核对，不作为报销凭证", X1, footerY);
+
+    // 斜水印（很淡，不影响看内容，也防止被当成正式发票）
+    ctx.save();
+    ctx.translate(W / 2, H / 2);
+    ctx.rotate(-Math.PI / 12);
+    ctx.font = "700 78px " + PREVIEW_FONT;
+    ctx.fillStyle = "rgba(190, 70, 55, 0.045)";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("预览样张 · 非正式发票", 0, 0);
+    ctx.restore();
+  }
+
+  function ensureInvoicePreviewModal() {
+    let modal = document.getElementById(PREVIEW_MODAL_ID);
+    if (modal && modal.dataset.tmBuild === "1") return modal;
+    if (modal) modal.remove();
+    const oldStyle = document.getElementById(PREVIEW_MODAL_ID + "-style");
+    if (oldStyle) oldStyle.remove();
+
+    const style = document.createElement("style");
+    style.id = PREVIEW_MODAL_ID + "-style";
+    style.textContent = `
+      ${TM_TOKENS}
+      #${PREVIEW_MODAL_ID} {
+        position: fixed; inset: 0; z-index: 2147483500;
+        display: none; align-items: center; justify-content: center;
+        padding: 18px; background: rgba(15, 23, 42, .56);
+        font: var(--tm-fs-md)/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+        color: var(--tm-text-1);
+      }
+      #${PREVIEW_MODAL_ID}.is-shown { display: flex; }
+      #${PREVIEW_MODAL_ID} * { box-sizing: border-box; }
+      #${PREVIEW_MODAL_ID} .tm-pv-box {
+        width: min(1140px, 96vw); max-height: 94vh;
+        display: flex; flex-direction: column; overflow: hidden;
+        background: #fff; border-radius: var(--tm-r-panel);
+        box-shadow: var(--tm-shadow-panel);
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-head {
+        display: flex; align-items: baseline; gap: 10px;
+        padding: 13px 18px; border-bottom: 1px solid var(--tm-line);
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-title {
+        font-size: var(--tm-fs-lg); font-weight: 600; letter-spacing: -.01em; white-space: nowrap;
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-title em {
+        font-style: normal; font-size: var(--tm-fs-sm); font-weight: 500; color: #c0392b; margin-left: 2px;
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-sub {
+        flex: 1 1 auto; min-width: 0; color: var(--tm-text-3); font-size: var(--tm-fs-xs);
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-close {
+        flex: 0 0 auto; width: 28px; height: 28px; margin-right: -4px; padding: 0;
+        border: 0; border-radius: var(--tm-r-ctl); background: none;
+        color: var(--tm-text-3); font: inherit; font-size: 19px; line-height: 1; cursor: pointer;
+        transition: color var(--tm-dur) var(--tm-ease), background var(--tm-dur) var(--tm-ease);
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-close:hover { color: #d93a3a; background: #fff1f0; }
+      #${PREVIEW_MODAL_ID} .tm-pv-body {
+        padding: 16px 18px 14px; overflow: auto; background: #f3f4f6;
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-canvas {
+        display: block; width: 100%; max-width: 1040px; height: auto; margin: 0 auto;
+        background: #fdfbf6; border-radius: 2px;
+        box-shadow: 0 10px 28px rgba(15, 23, 42, .16);
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-foot {
+        display: flex; align-items: center; gap: 10px;
+        padding: 10px 18px; border-top: 1px solid var(--tm-line);
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-status {
+        min-width: 0; font-size: var(--tm-fs-xs); color: var(--tm-text-3);
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-actions {
+        flex: 0 0 auto; display: flex; gap: 8px; margin-left: auto;
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-btn {
+        height: 32px; padding: 0 14px;
+        border: 1px solid var(--tm-line-2); border-radius: var(--tm-r-ctl);
+        background: #fff; color: var(--tm-text-1); font: inherit; font-size: var(--tm-fs-md); cursor: pointer;
+        transition: border-color var(--tm-dur) var(--tm-ease), color var(--tm-dur) var(--tm-ease),
+                    background var(--tm-dur) var(--tm-ease);
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-btn:hover { border-color: var(--tm-blue); color: var(--tm-blue); }
+      #${PREVIEW_MODAL_ID} .tm-pv-btn.primary {
+        background: var(--tm-blue); border-color: var(--tm-blue); color: #fff;
+      }
+      #${PREVIEW_MODAL_ID} .tm-pv-btn.primary:hover {
+        background: var(--tm-blue-dark); border-color: var(--tm-blue-dark); color: #fff;
+      }
+    `;
+    document.head.appendChild(style);
+
+    modal = document.createElement("div");
+    modal.id = PREVIEW_MODAL_ID;
+    modal.dataset.tmBuild = "1";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-label", "发票预览（样张）");
+
+    const box = document.createElement("div");
+    box.className = "tm-pv-box";
+
+    const head = document.createElement("div");
+    head.className = "tm-pv-head";
+    const title = document.createElement("div");
+    title.className = "tm-pv-title";
+    title.textContent = "发票预览";
+    const tag = document.createElement("em");
+    tag.textContent = "（样张）";
+    title.appendChild(tag);
+    const sub = document.createElement("div");
+    sub.className = "tm-pv-sub";
+    sub.textContent = "票面数据取自当前行与商品明细；未生成的发票号码 / 开票日期留空，不编造";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "tm-pv-close";
+    closeBtn.textContent = "×";
+    closeBtn.title = "关闭";
+    closeBtn.setAttribute("aria-label", "关闭");
+    closeBtn.addEventListener("click", closeInvoicePreview);
+    head.append(title, sub, closeBtn);
+
+    const body = document.createElement("div");
+    body.className = "tm-pv-body";
+    const canvas = document.createElement("canvas");
+    canvas.className = "tm-pv-canvas";
+    body.appendChild(canvas);
+
+    const foot = document.createElement("div");
+    foot.className = "tm-pv-foot";
+    const status = document.createElement("span");
+    status.className = "tm-pv-status";
+    status.textContent = PREVIEW_DEFAULT_STATUS;
+    const actions = document.createElement("span");
+    actions.className = "tm-pv-actions";
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "tm-pv-btn";
+    copyBtn.textContent = "复制图片";
+    copyBtn.addEventListener("click", copyInvoicePreview);
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "tm-pv-btn primary";
+    saveBtn.textContent = "保存 PNG";
+    saveBtn.addEventListener("click", saveInvoicePreview);
+
+    const closeAction = document.createElement("button");
+    closeAction.type = "button";
+    closeAction.className = "tm-pv-btn";
+    closeAction.textContent = "关闭";
+    closeAction.addEventListener("click", closeInvoicePreview);
+
+    actions.append(copyBtn, saveBtn, closeAction);
+    foot.append(status, actions);
+    box.append(head, body, foot);
+    modal.appendChild(box);
+
+    modal.addEventListener("click", (event) => {
+      if (event.target === modal) closeInvoicePreview();
+    });
+    document.addEventListener(
+      "keydown",
+      (event) => {
+        if (event.key !== "Escape") return;
+        if (!modal.classList.contains("is-shown")) return;
+        event.stopPropagation();
+        closeInvoicePreview();
+      },
+      true
+    );
+
+    document.body.appendChild(modal);
+    return modal;
+  }
+
+  function setPreviewStatus(text) {
+    const modal = document.getElementById(PREVIEW_MODAL_ID);
+    const status = modal && modal.querySelector(".tm-pv-status");
+    if (status) status.textContent = text;
+  }
+
+  function closeInvoicePreview() {
+    const modal = document.getElementById(PREVIEW_MODAL_ID);
+    if (modal) modal.classList.remove("is-shown");
+  }
+
+  function saveInvoicePreview() {
+    if (!previewCurrent || !previewCurrent.canvas) return;
+    const { canvas, fileName } = previewCurrent;
+    setPreviewStatus("正在生成图片…");
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        setPreviewStatus("生成 PNG 失败，请重试");
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      triggerFileDownload(url, fileName);
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      setPreviewStatus("已保存 " + fileName);
+    }, "image/png");
+  }
+
+  async function copyInvoicePreview() {
+    if (!previewCurrent || !previewCurrent.canvas) return;
+    if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
+      setPreviewStatus("当前浏览器不支持复制图片，请点「保存 PNG」");
+      return;
+    }
+    try {
+      const canvas = previewCurrent.canvas;
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      if (!blob) throw new Error("empty");
+      await navigator.clipboard.write([
+        new ClipboardItem({ "image/png": blob }),
+      ]);
+      setPreviewStatus("已复制图片，可直接粘贴到聊天窗口");
+    } catch (error) {
+      setPreviewStatus("复制失败，请点「保存 PNG」后发送");
+    }
+  }
+
+  function openInvoicePreview(applyCode) {
+    const items = getCachedDetail(applyCode);
+    if (!items || !items.length) {
+      showDownloadTip("这张发票还没有商品明细，无法生成发票预览", false);
+      return;
+    }
+    const modal = ensureInvoicePreviewModal();
+    const canvas = modal.querySelector(".tm-pv-canvas");
+    const data = collectInvoicePreviewData(applyCode, items);
+    renderInvoicePreviewCanvas(canvas, data);
+    previewCurrent = {
+      canvas,
+      fileName: buildPreviewFileName(data),
+      applyCode,
+    };
+    setPreviewStatus(PREVIEW_DEFAULT_STATUS);
+    modal.classList.add("is-shown");
+    const body = modal.querySelector(".tm-pv-body");
+    if (body) body.scrollTop = 0;
+  }
+
+  /* 行数据/明细更新后，如果预览弹窗正开着同一张票，就按最新数据重画一遍（不重开弹窗、不重置状态栏）。 */
+  function refreshOpenInvoicePreview(applyCode) {
+    if (!applyCode) return;
+    const modal = document.getElementById(PREVIEW_MODAL_ID);
+    if (!modal || !modal.classList.contains("is-shown")) return;
+    if (!previewCurrent || previewCurrent.applyCode !== applyCode) return;
+    const items = getCachedDetail(applyCode);
+    if (!items || !items.length) return;
+    const canvas = modal.querySelector(".tm-pv-canvas");
+    if (!canvas) return;
+    const data = collectInvoicePreviewData(applyCode, items);
+    renderInvoicePreviewCanvas(canvas, data);
+    previewCurrent = {
+      canvas,
+      fileName: buildPreviewFileName(data),
+      applyCode,
+    };
+  }
 
   /******************** 9) 复制：按页面可视列顺序输出 ********************/
   function selectionIntersectsNode(selection, node) {
@@ -7624,6 +8790,183 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
   /******************** 11.7) 销方公司真值：旁听接口响应 ********************/
   /* 页面自己拉数据（合并列表 / 按订单查 / 详情）时，响应里都带着 contractCompanyName —— 旁听下来
      当真值用，最可靠：既不依赖站点会不会重画那一格，也不用额外发请求。 */
+  /* ---- 列表行快照：编辑申请后数据变了，脚本侧的所有缓存 / 文案都要跟着刷新 ------------
+     行数据来源 = 旁听 `/invoice/...` 响应里带 applyCode 的对象（列表 / 详情都算）。
+     只记录旁听到的字段：销方全称、客户名称、税号、金额、备注。
+     · 第一次看到这一行只建基线；
+     · 后续响应里字段值变了（changed）⇒ 丢弃该行明细缓存重拉 + 清行签名重画 + 预览弹窗同步；
+     · 只是后到的响应补齐了之前没有的字段（added）⇒ 只重画与刷新预览，不白重拉明细。 */
+  const ROW_CUSTOMER_KEYS = ["customerCompanyName", "customerName", "buyerCompanyName"];
+  const ROW_TAX_KEYS = [
+    "customerTaxpayerNumber",
+    "customerTaxNumber",
+    "customerTaxNo",
+    "customerTaxpayerNo",
+    "taxpayerNumber",
+    "taxpayerNo",
+    "buyerTaxpayerNumber",
+    "buyerTaxpayerNo",
+    "buyerTaxNo",
+  ];
+
+  function normalizeSnapshotAmount(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const raw =
+      typeof value === "number" ? value : Number(String(value).replace(/,/g, ""));
+    if (!Number.isFinite(raw)) return null;
+    return Math.round(raw * 100) / 100;
+  }
+
+  function snapshotValuesEqual(field, a, b) {
+    if (field === "amount") {
+      if (a === null || a === undefined || b === null || b === undefined) {
+        return a === b;
+      }
+      return Math.abs(a - b) <= 0.005;
+    }
+    if (field === "remark") {
+      return (
+        String(a == null ? "" : a).replace(/\r\n?/g, "\n").trim() ===
+        String(b == null ? "" : b).replace(/\r\n?/g, "\n").trim()
+      );
+    }
+    return (
+      String(a == null ? "" : a).trim() === String(b == null ? "" : b).trim()
+    );
+  }
+
+  function invalidateDetailForRow(applyCode) {
+    if (!applyCode) return;
+    detailCache.delete(applyCode);
+    detailStaleRetry.delete(applyCode);
+    detailFailed.delete(applyCode);
+    detailRequested.delete(applyCode);
+    detailForce.add(applyCode);
+    scheduleDetailPersist();
+    if (enabled) queueDetailFetch(applyCode);
+  }
+
+  function updateRowSnapshot(applyCode, patch) {
+    if (!applyCode || !patch) return null;
+    const keys = Object.keys(patch);
+    if (!keys.length) return null;
+
+    const prev = rowSnapshot.get(applyCode) || null;
+    const next = prev ? { ...prev } : {};
+    const changed = [];
+    const added = [];
+
+    keys.forEach((key) => {
+      const value = patch[key];
+      if (value === undefined) return;
+      const had = prev && Object.prototype.hasOwnProperty.call(prev, key);
+      if (!had) {
+        next[key] = value;
+        if (prev) added.push(key);
+      } else if (!snapshotValuesEqual(key, prev[key], value)) {
+        next[key] = value;
+        changed.push(key);
+      } else {
+        next[key] = prev[key];
+      }
+    });
+
+    rowSnapshot.set(applyCode, next);
+    if (!changed.length && !added.length) return null;
+
+    const row = findRowByApplyCode(applyCode);
+    if (row) {
+      rowSig.delete(row);
+      if (observedTableRoot) {
+        const customerIdx = getHeaderIndexMap(observedTableRoot).get("开票客户");
+        if (customerIdx !== undefined) {
+          syncCustomerCellFromSnapshot(row, customerIdx, applyCode);
+        }
+      }
+    }
+    // 先用现有明细按新行数据重画一遍预览（备注 / 销方 / 客户 / 税号立刻生效），
+    // 再把明细缓存判过期去重拉；新明细回来 refreshRowHint 会再画一次。
+    refreshOpenInvoicePreview(applyCode);
+    if (changed.length) {
+      // 备注 / 客户名 / 税号 / 金额 / 销方变了：明细缓存也可能已过期 → 重拉
+      invalidateDetailForRow(applyCode);
+    }
+    scheduleWork(false);
+    return { changed, added };
+  }
+
+  /* 详情接口返回的是刚拉到的真值：用来同步快照，但不再触发「明细过期」重拉（本身已是新明细）。
+     如果详情里的客户名称 / 税号 / 金额 / 销方和旧快照不同，只重画 + 刷新预览。 */
+  function syncRowSnapshotFromDetail(applyCode, patch) {
+    if (!applyCode || !patch) return false;
+    const keys = Object.keys(patch);
+    if (!keys.length) return false;
+    const prev = rowSnapshot.get(applyCode) || null;
+    if (!prev) {
+      rowSnapshot.set(applyCode, { ...patch });
+      return false;
+    }
+    const next = { ...prev };
+    let changed = false;
+    keys.forEach((key) => {
+      const value = patch[key];
+      if (value === undefined) return;
+      const had = Object.prototype.hasOwnProperty.call(prev, key);
+      if (!had || !snapshotValuesEqual(key, prev[key], value)) {
+        next[key] = value;
+        changed = true;
+      }
+    });
+    rowSnapshot.set(applyCode, next);
+    if (!changed) return false;
+    const row = findRowByApplyCode(applyCode);
+    if (row) {
+      rowSig.delete(row);
+      if (observedTableRoot) {
+        const customerIdx = getHeaderIndexMap(observedTableRoot).get("开票客户");
+        if (customerIdx !== undefined) {
+          syncCustomerCellFromSnapshot(row, customerIdx, applyCode);
+        }
+      }
+    }
+    refreshOpenInvoicePreview(applyCode);
+    scheduleWork(false);
+    return true;
+  }
+
+  function readRowSnapshotPatch(value) {
+    const patch = {};
+    if (typeof value.contractCompanyName === "string" && value.contractCompanyName) {
+      patch.seller = value.contractCompanyName;
+    }
+    for (const key of ROW_CUSTOMER_KEYS) {
+      if (
+        Object.prototype.hasOwnProperty.call(value, key) &&
+        typeof value[key] === "string"
+      ) {
+        patch.customer = value[key];
+        break;
+      }
+    }
+    for (const key of ROW_TAX_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+      const raw = value[key];
+      if (typeof raw === "string") {
+        patch.taxNo = raw.trim();
+        break;
+      }
+      if (typeof raw === "number" && Number.isFinite(raw)) {
+        patch.taxNo = String(raw);
+        break;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(value, "invoiceAmount")) {
+      const amount = normalizeSnapshotAmount(value.invoiceAmount);
+      if (amount !== null) patch.amount = amount;
+    }
+    return patch;
+  }
+
   function recordSellerTruth(value, depth) {
     if (!value || typeof value !== "object" || depth > TRUTH_SCAN_DEPTH) return false;
 
@@ -7639,9 +8982,37 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const code = value.applyCode;
     const name = value.contractCompanyName;
 
-    if (typeof code === "string" && code && typeof name === "string" && name) {
-      if (sellerTruth.get(code) !== name) {
+    if (typeof code === "string" && code) {
+      const patch = readRowSnapshotPatch(value);
+
+      if (typeof name === "string" && name && sellerTruth.get(code) !== name) {
         sellerTruth.set(code, name);
+        changed = true;
+      }
+
+      // 列表接口每行带「备注栏」文本 remark（详情接口没有；approveRemark 是审批备注，不是这个）
+      let remarkPatch = null;
+      if (Object.prototype.hasOwnProperty.call(value, "remark")) {
+        remarkPatch = typeof value.remark === "string" ? value.remark : "";
+      } else if (
+        Object.prototype.hasOwnProperty.call(value, "invoiceApplyId") ||
+        Object.prototype.hasOwnProperty.call(value, "statusName")
+      ) {
+        // 列表行没有 remark 键 = 这张票的备注栏为空（避免改回空后还留着旧文本）
+        remarkPatch = "";
+      }
+      if (remarkPatch !== null) {
+        patch.remark = remarkPatch;
+        if (invoiceRemarks.get(code) !== remarkPatch) {
+          invoiceRemarks.set(code, remarkPatch);
+          changed = true;
+        }
+      }
+
+      // 详情响应自带 taxableList（本身就是最新明细）：只同步快照，不再反过来把明细判过期
+      if (Array.isArray(value.taxableList)) {
+        if (syncRowSnapshotFromDetail(code, patch)) changed = true;
+      } else if (updateRowSnapshot(code, patch)) {
         changed = true;
       }
     }
@@ -7696,6 +9067,68 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     }
   }
 
+  // 写接口请求体里可能嵌套多层（明细数组等），把 applyCode / invoiceApplyCode 全翻出来
+  function collectApplyCodesFromBody(bodyText) {
+    const json = parseJsonBody(bodyText);
+    if (!json) return [];
+    const codes = [];
+    const seen = new Set();
+    const walk = (value, depth) => {
+      if (
+        !value ||
+        typeof value !== "object" ||
+        depth > 6 ||
+        codes.length >= TRUTH_REFRESH_MAX_ROWS
+      ) {
+        return;
+      }
+      if (Array.isArray(value)) {
+        value.forEach((item) => walk(item, depth + 1));
+        return;
+      }
+      for (const key of ["applyCode", "invoiceApplyCode"]) {
+        const raw = value[key];
+        if (typeof raw === "string" && raw && !seen.has(raw)) {
+          seen.add(raw);
+          codes.push(raw);
+        }
+      }
+      Object.keys(value).forEach((key) => {
+        const child = value[key];
+        if (child && typeof child === "object") walk(child, depth + 1);
+      });
+    };
+    walk(json, 0);
+    return codes;
+  }
+
+  /* 编辑保存（写接口）完成后：这些行的明细/备注/客户/金额都可能已经变了。
+     明细必须丢掉缓存重拉（applyCode 没变、缓存不会自己过期）；行签名清掉让下一次渲染读新数据。
+     拿不到申请单号时退回原来「补销方真值」的口径：刷可见的前几行。 */
+  function markRowsForRefresh(codes) {
+    const list = [...new Set((codes || []).filter(Boolean))].slice(
+      0,
+      TRUTH_REFRESH_MAX_ROWS
+    );
+    if (!list.length) return list;
+    list.forEach((code) => {
+      const row = findRowByApplyCode(code);
+      if (row) rowSig.delete(row);
+      invalidateDetailForRow(code);
+    });
+    scheduleWork(false);
+    return list;
+  }
+
+  function handleInvoiceWriteCompleted(bodyText) {
+    // 走统一明细队列重拉：拉回来时 absorbDetailData 会顺手校准销方真值，不用再发第二遍详情请求
+    const codes = collectApplyCodesFromBody(bodyText);
+    const targets = codes.length
+      ? codes
+      : getVisibleApplyCodes().slice(0, TRUTH_REFRESH_MAX_ROWS);
+    if (targets.length) markRowsForRefresh(targets);
+  }
+
   // 记住页面自己在用的 regionCode，主动补真值时照抄，避免猜
   function rememberRequestMeta(url, method, bodyText) {
     if (!String(url || "").includes("/invoice/")) return;
@@ -7729,44 +9162,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       .filter(Boolean);
   }
 
-  /* 保存后页面自己的重拉不一定把销方公司带回来（实测订单页就没有），
-     所以照着「详情」那条接口主动补一次真值 —— 拿到就立刻纠正显示。 */
-  function refreshSellerTruth(applyCodes) {
-    const codes = [
-      ...new Set((applyCodes || []).filter(Boolean)),
-    ].slice(0, TRUTH_REFRESH_MAX_ROWS);
-
-    const target = codes.length ? codes : getVisibleApplyCodes().slice(0, TRUTH_REFRESH_MAX_ROWS);
-    if (!target.length) return;
-
-    const now = Date.now();
-    if (now - lastTruthRefreshAt < TRUTH_REFRESH_GAP_MS) return;
-    lastTruthRefreshAt = now;
-
-    target.forEach((applyCode) => {
-      try {
-        fetch(TRUTH_DETAIL_URL, {
-          method: "POST",
-          credentials: "include",
-          headers: {
-            "Content-Type": "application/json",
-            mnClientId: SOA_CLIENT_ID,
-          },
-          body: JSON.stringify({
-            applyCode: applyCode,
-            regionCode: soaRegionCode,
-          }),
-        })
-          .then((response) => response.text())
-          .then((text) => {
-            if (readSellerTruthFromText(text)) scheduleWork(false);
-          })
-          .catch(() => {});
-      } catch (error) {}
-    });
-  }
-
-  // 只旁听，不改动任何请求 / 响应本身；另外写接口一完成就主动补一次真值。
+  // 只旁听，不改动任何请求 / 响应本身；另外写接口一完成就排队重拉受影响行的明细（顺带校准销方真值）。
   function installTruthHook() {
     if (truthHookInstalled) return;
     truthHookInstalled = true;
@@ -7795,8 +9191,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
           result
             .then((response) => {
               if (isInvoiceWriteRequest(url, method)) {
-                const hint = pickStringField(parseJsonBody(bodyText), ["applyCode", "invoiceApplyCode"], 0);
-                refreshSellerTruth(hint ? [hint] : []);
+                handleInvoiceWriteCompleted(bodyText);
               }
 
               response
@@ -7836,8 +9231,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
         this.addEventListener("load", () => {
           try {
             if (isInvoiceWriteRequest(url, method)) {
-              const hint = pickStringField(parseJsonBody(bodyText), ["applyCode", "invoiceApplyCode"], 0);
-              refreshSellerTruth(hint ? [hint] : []);
+              handleInvoiceWriteCompleted(bodyText);
             }
 
             if (readSellerTruthFromText(this.responseText)) scheduleWork(false);
