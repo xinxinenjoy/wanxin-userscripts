@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         发票-1.2订单页面
 // @namespace    https://tampermonkey.net/soa-order-invoice/
-// @version      1.47
+// @version      1.48
 // @description  发票订单页面：优化SOA发票页面的表格布局，此脚本处理的是通过某个订单进入的开票页面。与全局开票脚本互不影响。
 
 // @match        https://checkup-soa3.health-100.cn/*
@@ -150,10 +150,38 @@
     "SOA开票": "订单开票",
     "SOA合并开票": "主页开票",
     "否": "—",
-    "新乡美年大健康管理有限公司门诊部": "门诊部（宝龙）",
-    "新乡美年大健康管理有限公司高新门诊部": "高新（玫瑰园）",
-    "长垣美年大健康管理有限公司门诊部": "长垣（长垣店）",
   };
+
+  /* 销方公司资料（2026-12-17 用户要求从「文案替换」拆出来，放在页面配置最上方）：
+     title       完整抬头 —— 发票票面上的销方全称，也是匹配列表里销方公司格的依据
+     taxNo       税号 —— 发票预览「销售方信息」里的统一社会信用代码/纳税人识别号（页面与接口没有，只能配）
+     displayName 显示名称 —— 列表「销方公司」列里替代完整抬头显示的简称（留空 = 原样显示完整抬头）
+     remark      默认备注 —— 发票预览备注栏固定带出的销方地址/电话/开户行/账号（可留空）
+     存在两页共用的 tm-fapiao-settings.sellers 里；旧版把显示名称放在 textReplace 里的，首次加载自动迁过来。 */
+  const DEFAULT_SELLERS = [
+    {
+      title: "新乡美年大健康管理有限公司高新门诊部",
+      taxNo: "",
+      displayName: "高新（玫瑰园）",
+      remark:
+        "销售方地址:新乡市高新区化工路与牧野路交叉口西北角清韵花园（南区）3号楼; 电话:03735925777;\n" +
+        "销方开户银行:中国工商银行股份有限公司新乡新区支行; 银行账号:1704020209200169171;",
+    },
+    {
+      title: "新乡美年大健康管理有限公司门诊部",
+      taxNo: "",
+      displayName: "门诊部（宝龙）",
+      remark:
+        "销售方地址:新乡市红旗区辉龙阳光城怡苑11号楼; 电话:0373-5925777;\n" +
+        "销方开户银行:中国工商银行股份有限公司新乡新区支行; 银行账号:1704020219200018511",
+    },
+    {
+      title: "长垣美年大健康管理有限公司门诊部",
+      taxNo: "",
+      displayName: "长垣（长垣店）",
+      remark: "",
+    },
+  ];
 
   const WIDTH_STEP = 60;
 
@@ -170,6 +198,7 @@
   const COLUMN_MAX_WIDTH = 900;
 
   let TEXT_REPLACE = { ...DEFAULT_TEXT_REPLACE };
+  let SELLER_PROFILES = DEFAULT_SELLERS.map((item) => ({ ...item }));
   const columnWidths = {}; // header → px（只在用户拖动过之后才有值）
 
   function readStoredJson(key) {
@@ -214,6 +243,55 @@
     }
   }
 
+  function normalizeSellerProfiles(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    list.forEach((item) => {
+      if (!item || typeof item !== "object") return;
+      const title = String(item.title || "").trim();
+      if (!title) return;
+      out.push({
+        title,
+        taxNo: String(item.taxNo || "").trim(),
+        displayName: String(item.displayName || "").trim(),
+        remark: String(item.remark || "").replace(/\r\n?/g, "\n").trim(),
+      });
+    });
+    return out;
+  }
+
+  /* 旧版没有独立的销方公司配置：显示名称写在「文案替换」表里（完整抬头 → 简称）。
+     首次加载时搬过来：默认那三家沿用用户改过的简称；其它「…有限公司…」条目也一并搬走，
+     文案替换表里清掉这几条，避免两处重复替换。
+     ⚠️ 这里是 loadSettings 里调的，加载时机早于文件后面的 normText 常量，不能引用它。 */
+  function migrateSellersFromTextReplace() {
+    const keyOf = (value) => String(value || "").replace(/\s+/g, " ").trim();
+    const nextSellers = DEFAULT_SELLERS.map((item) => ({ ...item }));
+    const byTitle = new Map(
+      nextSellers.map((item) => [keyOf(item.title), item])
+    );
+    const rest = {};
+    Object.entries(TEXT_REPLACE).forEach(([source, target]) => {
+      const hit = byTitle.get(keyOf(source));
+      if (hit) {
+        if (typeof target === "string") hit.displayName = target.trim();
+        return;
+      }
+      if (source.includes("有限公司")) {
+        nextSellers.push({
+          title: source.trim(),
+          taxNo: "",
+          displayName: typeof target === "string" ? target.trim() : "",
+          remark: "",
+        });
+        return;
+      }
+      rest[source] = target;
+    });
+    TEXT_REPLACE = rest;
+    SELLER_PROFILES = nextSellers;
+  }
+
   function loadSettings() {
     const shared = readStoredJson(SETTINGS_STORAGE_KEY);
 
@@ -224,6 +302,13 @@
       if (entries.length) TEXT_REPLACE = Object.fromEntries(entries);
     }
 
+    // 销方公司（2026-12-17 从文案替换拆出，两页共用）：有独立配置就用；旧数据从文案替换里迁
+    if (shared && Array.isArray(shared.sellers)) {
+      SELLER_PROFILES = normalizeSellerProfiles(shared.sellers);
+    } else {
+      migrateSellersFromTextReplace();
+    }
+
     // 列配置只认本页自己的 key；没有（第一次装这版）就从旧版共用 key 里搬一份过来
     const own = readStoredJson(COLUMN_STORAGE_KEY);
     applyColumnConfig(own || shared);
@@ -231,9 +316,10 @@
 
   function persistSettings() {
     try {
-      // 共享 key 只负责文案替换；把原有字段读出来再写回，别把旧版留下的列配置抹掉
+      // 共享 key 负责文案替换 + 销方公司；把原有字段读出来再写回，别把旧版留下的列配置抹掉
       const shared = readStoredJson(SETTINGS_STORAGE_KEY) || {};
       shared.textReplace = TEXT_REPLACE;
+      shared.sellers = SELLER_PROFILES.map((item) => ({ ...item }));
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(shared));
 
       localStorage.setItem(
@@ -1034,10 +1120,22 @@
     return source.replace(new RegExp(pattern, "g"), value);
   }
 
+  /* 实际生效的替换表 = 普通文案替换 + 销方公司（完整抬头 → 显示名称）。
+     销方公司的显示名称留空时不替换（原样显示完整抬头）。 */
+  function getEffectiveTextReplace() {
+    const map = { ...TEXT_REPLACE };
+    SELLER_PROFILES.forEach((item) => {
+      const title = String(item.title || "").trim();
+      const display = String(item.displayName || "").trim();
+      if (title && display && title !== display) map[title] = display;
+    });
+    return map;
+  }
+
   function safeReplaceText(text) {
     let output = text;
 
-    for (const [source, target] of Object.entries(TEXT_REPLACE)) {
+    for (const [source, target] of Object.entries(getEffectiveTextReplace())) {
       // 部分目标文案仍包含源文案（例如“作废”），避免重复扩写。
       if (
         target &&
@@ -2108,6 +2206,84 @@
     return row;
   }
 
+  /* 设置面板「销方公司」一条：完整抬头 / 税号 + 显示名称 / 默认备注 */
+  function createSellerSettingRow(profile) {
+    const data = profile || {};
+    const row = document.createElement("div");
+    row.className = "tm-set-seller";
+
+    const head = document.createElement("div");
+    head.className = "tm-set-seller-head";
+
+    const name = document.createElement("span");
+    name.className = "tm-set-seller-name";
+
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "tm-set-remove";
+    remove.textContent = "×";
+    remove.title = "删除这家销方公司";
+    remove.addEventListener("click", () => row.remove());
+
+    head.append(name, remove);
+
+    const makeField = (labelText, inputEl) => {
+      const label = document.createElement("label");
+      label.className = "tm-set-field";
+      const caption = document.createElement("span");
+      caption.className = "tm-set-field-label";
+      caption.textContent = labelText;
+      label.append(caption, inputEl);
+      return label;
+    };
+
+    const titleInput = document.createElement("input");
+    titleInput.type = "text";
+    titleInput.className = "tm-set-input tm-seller-title";
+    titleInput.placeholder = "完整抬头，例：新乡美年大健康管理有限公司高新门诊部";
+    titleInput.value = data.title || "";
+
+    const taxInput = document.createElement("input");
+    taxInput.type = "text";
+    taxInput.className = "tm-set-input tm-seller-tax";
+    taxInput.placeholder = "统一社会信用代码 / 纳税人识别号";
+    taxInput.value = data.taxNo || "";
+
+    const displayInput = document.createElement("input");
+    displayInput.type = "text";
+    displayInput.className = "tm-set-input tm-seller-display";
+    displayInput.placeholder = "列表里的简称，留空 = 显示完整抬头";
+    displayInput.value = data.displayName || "";
+
+    const remarkInput = document.createElement("textarea");
+    remarkInput.className = "tm-set-textarea tm-seller-remark";
+    remarkInput.rows = 3;
+    remarkInput.placeholder =
+      "发票预览备注栏固定带出的销方地址/电话/开户行/账号（可留空）";
+    remarkInput.value = data.remark || "";
+
+    const pair = document.createElement("div");
+    pair.className = "tm-set-field-row";
+    pair.append(
+      makeField("税号", taxInput),
+      makeField("显示名称", displayInput)
+    );
+
+    const syncName = () => {
+      name.textContent = titleInput.value.trim() || "新销方公司";
+    };
+    titleInput.addEventListener("input", syncName);
+    syncName();
+
+    row.append(
+      head,
+      makeField("完整抬头", titleInput),
+      pair,
+      makeField("默认备注", remarkInput)
+    );
+    return row;
+  }
+
   // 设置面板里「列」那一行：拖拽手柄 + 勾选框 + 列名
   /* 2026-10-28 红领巾要求「排序模块可以手动拖拽调整位置，不要箭头」⇒
      去掉了 ↑↓ 两个按钮，改成按住左侧手柄拖动整行（HTML5 拖放，colBox 上统一处理）。 */
@@ -2283,6 +2459,47 @@
         #${SETTINGS_PANEL_ID} button:active { transform: none; }
       }
 
+      /* 销方公司配置：每条 = 完整抬头 / 税号 + 显示名称 / 默认备注 */
+      #${SETTINGS_PANEL_ID} .tm-set-sellers {
+        display: flex; flex-direction: column; gap: 10px; margin-bottom: 10px;
+      }
+      #${SETTINGS_PANEL_ID} .tm-set-seller {
+        display: flex; flex-direction: column; gap: 8px;
+        padding: 10px 12px 12px; border: 1px solid var(--tm-line);
+        border-radius: var(--tm-r-ctl); background: #fcfcfd;
+      }
+      #${SETTINGS_PANEL_ID} .tm-set-seller-head {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      }
+      #${SETTINGS_PANEL_ID} .tm-set-seller-name {
+        min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        font-size: var(--tm-fs-sm); font-weight: 600; color: var(--tm-text-2);
+      }
+      #${SETTINGS_PANEL_ID} .tm-set-field {
+        display: flex; flex-direction: column; gap: 4px; min-width: 0;
+      }
+      #${SETTINGS_PANEL_ID} .tm-set-field-label {
+        font-size: var(--tm-fs-xs); color: var(--tm-text-3); line-height: 1.4;
+      }
+      #${SETTINGS_PANEL_ID} .tm-set-field-row {
+        display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+      }
+      #${SETTINGS_PANEL_ID} .tm-set-seller .tm-set-input {
+        width: 100%; flex: 0 0 auto; height: 32px; font-size: var(--tm-fs-sm);
+      }
+      #${SETTINGS_PANEL_ID} .tm-set-textarea {
+        width: 100%; min-height: 62px; padding: 8px 10px; resize: vertical;
+        border: 1px solid var(--tm-line-2); border-radius: var(--tm-r-ctl);
+        font: inherit; font-size: var(--tm-fs-sm); line-height: 1.6;
+        color: var(--tm-text-1); background: #fff;
+        transition: border-color var(--tm-dur) var(--tm-ease),
+                    box-shadow var(--tm-dur) var(--tm-ease);
+      }
+      #${SETTINGS_PANEL_ID} .tm-set-textarea:focus {
+        outline: none; border-color: var(--tm-blue);
+        box-shadow: 0 0 0 3px rgba(35,127,254,.14);
+      }
+
       /* 列设置：一行 = 拖拽手柄 + 勾选框 + 列名 */
       #${SETTINGS_PANEL_ID} .tm-set-cols {
         display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px;
@@ -2352,7 +2569,54 @@
     const body = document.createElement("div");
     body.className = "tm-set-body";
 
-    // ① 文案替换
+    // ① 销方公司（放最上方）：完整抬头 / 税号 / 显示名称 / 默认备注
+    const sellerSection = document.createElement("div");
+    sellerSection.className = "tm-set-section";
+
+    const sellerTitle = document.createElement("h4");
+    sellerTitle.textContent = "销方公司";
+    const sellerTip = document.createElement("p");
+    sellerTip.className = "tm-set-tip";
+    sellerTip.textContent =
+      "完整抬头 = 发票票面上的销方全称（也用来匹配列表里这一格）；税号显示在发票预览的「销售方信息」；" +
+      "显示名称 = 列表「销方公司」列里显示的简称（留空就原样显示完整抬头）；" +
+      "默认备注 = 发票预览备注栏固定带出的地址/电话/开户行/账号。改完点保存会刷新页面。";
+
+    const sellerBox = document.createElement("div");
+    sellerBox.className = "tm-set-sellers";
+
+    const addSellerBtn = document.createElement("button");
+    addSellerBtn.type = "button";
+    addSellerBtn.className = "tm-set-add";
+    addSellerBtn.textContent = "+ 添加销方公司";
+    addSellerBtn.addEventListener("click", () => {
+      const row = createSellerSettingRow({});
+      sellerBox.appendChild(row);
+      row.querySelector(".tm-seller-title").focus();
+      const bodyEl = panel.querySelector(".tm-set-body");
+      if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+    });
+
+    const resetSellerBtn = document.createElement("button");
+    resetSellerBtn.type = "button";
+    resetSellerBtn.className = "tm-set-reset";
+    resetSellerBtn.textContent = "恢复默认销方资料";
+    resetSellerBtn.addEventListener("click", () => {
+      sellerBox.textContent = "";
+      DEFAULT_SELLERS.forEach((profile) => {
+        sellerBox.appendChild(createSellerSettingRow(profile));
+      });
+      panel.querySelector(".tm-set-msg").textContent =
+        "已填入默认销方资料，点「保存并刷新」才生效";
+    });
+
+    const sellerActions = document.createElement("div");
+    sellerActions.style.display = "flex";
+    sellerActions.style.gap = "8px";
+    sellerActions.append(addSellerBtn, resetSellerBtn);
+    sellerSection.append(sellerTitle, sellerTip, sellerBox, sellerActions);
+
+    // ② 文案替换（普通，不含销方公司）
     const replaceSection = document.createElement("div");
     replaceSection.className = "tm-set-section";
 
@@ -2707,8 +2971,8 @@
       clearedSnapshot = null;
     };
 
-    // 「列」放在最上面：文案替换有十几行，放后面每次都要滚很久才看得到
-    body.append(colSection, replaceSection, widthSection, detailSection);
+    // 销方公司放最上方，普通文案替换紧随其后；「列」排在文案替换后面
+    body.append(sellerSection, replaceSection, colSection, widthSection, detailSection);
 
     const foot = document.createElement("div");
     foot.className = "tm-set-foot";
@@ -2735,6 +2999,23 @@
       });
 
       TEXT_REPLACE = next;
+
+      // 销方公司：按面板里现在的卡片读回来
+      const nextSellers = [];
+      panel.querySelectorAll(".tm-set-sellers .tm-set-seller").forEach((row) => {
+        const title = row.querySelector(".tm-seller-title").value.trim();
+        if (!title) return;
+        nextSellers.push({
+          title,
+          taxNo: row.querySelector(".tm-seller-tax").value.trim(),
+          displayName: row.querySelector(".tm-seller-display").value.trim(),
+          remark: row
+            .querySelector(".tm-seller-remark")
+            .value.replace(/\r\n?/g, "\n")
+            .trim(),
+        });
+      });
+      SELLER_PROFILES = nextSellers;
 
       // 列顺序 + 显隐：按面板里现在的行序读回来
       const colBox = panel.querySelector(".tm-set-cols");
@@ -2794,6 +3075,15 @@
 
   function openSettingsPanel() {
     const panel = ensureSettingsPanel();
+
+    const sellerBox = panel.querySelector(".tm-set-sellers");
+    if (sellerBox) {
+      sellerBox.textContent = "";
+      SELLER_PROFILES.forEach((profile) => {
+        sellerBox.appendChild(createSellerSettingRow(profile));
+      });
+    }
+
     const rowsBox = panel.querySelector(".tm-set-rows");
 
     rowsBox.textContent = "";
@@ -7598,9 +7888,10 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
      需求：把一行发票按「电子发票（普通发票）样张」的票面排出来，能直接截图或存 PNG 发给别人核对。
      口径：
        · 购方名称 + 税号、销方名称、商品明细（名称/单位/数量/单价/金额）取页面与详情接口的真实数据；
-       · 销方全称优先 sellerTruth（详情响应 contractCompanyName），没有再用文案替换表反查全称；
-       · 发票号码 / 开票日期 / 销售方税号 / 税率 / 税额 / 开票人 页面与接口都没有 → 留空或「—」，
-         绝不编造；标题带「（样张）」+ 斜水印 + 页脚声明，避免被当成正式发票；
+       · 销方全称优先「页面配置 → 销方公司」的完整抬头，其次 sellerTruth（详情响应 contractCompanyName），
+         再退回显示简称；
+       · 销方税号取「页面配置 → 销方公司」填写的税号；发票号码 / 开票日期 / 税率 / 税额 / 开票人
+         页面与接口都没有 → 留空或「—」，绝不编造；标题带「（样张）」+ 斜水印 + 页脚声明，避免被当成正式发票；
        · 票面用 Canvas 2D 直接画（不引第三方库、不走 CDN）：同一张 canvas 既显示在弹窗里，
          也用来「保存 PNG / 复制图片」。 */
 
@@ -7717,53 +8008,59 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     return lines;
   }
 
-  /* 销方全称：sellerTruth 最准；跨会话缓存后 map 为空时，用文案替换表从简称反查回全称。 */
-  function resolveSellerFullName(applyCode, shownSeller) {
-    const truth = sellerTruth.get(applyCode);
-    if (truth) return truth;
-    const shown = normText(shownSeller);
-    if (!shown) return "";
-    let best = "";
-    Object.entries(TEXT_REPLACE).forEach(([source, target]) => {
-      if (!source || !target) return;
-      if (normText(target) === shown && normText(source).length > best.length) {
-        best = normText(source);
-      }
-    });
-    return best || shown;
+  /* 按旁听到的销方全称 / 单元格里显示的简称，找配置里对应的销方公司资料。 */
+  function findSellerProfile(applyCode, shownSeller) {
+    const truth = normText(sellerTruth.get(applyCode) || "");
+    const shown = normText(shownSeller || "");
+    if (truth) {
+      const byTruth = SELLER_PROFILES.find(
+        (item) => normText(item.title) === truth
+      );
+      if (byTruth) return byTruth;
+    }
+    if (shown) {
+      return (
+        SELLER_PROFILES.find((item) => {
+          const title = normText(item.title);
+          const display = normText(item.displayName);
+          return (title && title === shown) || (display && display === shown);
+        }) || null
+      );
+    }
+    return null;
   }
 
-  /* 销方默认备注（开票备注栏固定带出的销方地址/电话/开户行/账号）。
-     ⚠️ 只给下面这两家已知销方套默认值；长垣等其他门诊部不硬套（否则地址、账号会张冠李戴）。
-     ⚠️ 高新门诊部要先匹配，别被「门诊部」误命中。 */
-  const SELLER_DEFAULT_REMARKS = [
-    {
-      match: ["新乡美年大健康管理有限公司高新门诊部", "高新（玫瑰园）"],
-      text:
-        "销售方地址:新乡市高新区化工路与牧野路交叉口西北角清韵花园（南区）3号楼; 电话:03735925777;\n" +
-        "销方开户银行:中国工商银行股份有限公司新乡新区支行; 银行账号:1704020209200169171;",
-    },
-    {
-      match: ["新乡美年大健康管理有限公司门诊部", "门诊部（宝龙）"],
-      text:
-        "销售方地址:新乡市红旗区辉龙阳光城怡苑11号楼; 电话:0373-5925777;\n" +
-        "销方开户银行:中国工商银行股份有限公司新乡新区支行; 银行账号:1704020219200018511",
-    },
-  ];
-
-  function getSellerDefaultRemark(sellerName) {
-    const name = normText(sellerName);
-    if (!name) return "";
-    const hit = SELLER_DEFAULT_REMARKS.find((entry) =>
-      entry.match.some((alias) => name === alias || name.includes(alias))
-    );
-    return hit ? hit.text : "";
+  /* 销方三件：票面销方名称（完整抬头）/ 税号 / 默认备注。
+     完整抬头优先配置（页面配置 → 销方公司），其次 sellerTruth（详情响应 contractCompanyName），
+     都没有才退回显示的简称（配置里找不到时沿用旧口径：从普通文案替换表从简称反查全称）。
+     税号与默认备注只从配置取 —— 页面/接口没有销方税号。 */
+  function resolveSellerPreviewInfo(applyCode, shownSeller) {
+    const truth = normText(sellerTruth.get(applyCode) || "");
+    const shown = normText(shownSeller || "");
+    const profile = findSellerProfile(applyCode, shownSeller);
+    const title = profile && normText(profile.title) ? profile.title.trim() : "";
+    let fallbackTitle = shown;
+    if (!title && !truth && shown) {
+      let best = "";
+      Object.entries(TEXT_REPLACE).forEach(([source, target]) => {
+        if (!source || !target) return;
+        if (normText(target) === shown && normText(source).length > best.length) {
+          best = normText(source);
+        }
+      });
+      fallbackTitle = best || shown;
+    }
+    return {
+      title: title || truth || fallbackTitle,
+      taxNo: profile && profile.taxNo ? String(profile.taxNo).trim() : "",
+      remark: profile && profile.remark ? String(profile.remark).trim() : "",
+    };
   }
 
-  /* 备注栏 = 销方默认内容 + 手动填写的备注（列表接口 remark；没有就只显示默认内容）。 */
-  function buildPreviewRemark(applyCode, sellerName) {
+  /* 备注栏 = 销方公司配置的默认备注 + 手动填写的备注（列表接口 remark；没有就只显示默认备注）。 */
+  function buildPreviewRemark(applyCode, sellerRemark) {
     const parts = [];
-    const fallback = getSellerDefaultRemark(sellerName);
+    const fallback = String(sellerRemark || "").trim();
     if (fallback) parts.push(fallback);
     const manual = String(invoiceRemarks.get(applyCode) || "")
       .replace(/\r\n?/g, "\n")
@@ -7802,19 +8099,19 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       (sum, item) => sum + (Number.isFinite(item.amount) ? item.amount : 0),
       0
     );
-    const sellerName = resolveSellerFullName(applyCode, row.seller || "");
+    const seller = resolveSellerPreviewInfo(applyCode, row.seller || "");
     return {
       applyCode,
       applyNo: row.applyNo || "",
       buyerName: row.customer || "",
       buyerTaxNo: row.customerCode || "",
-      sellerName,
-      // 销售方税号、发票号码、开票日期、税率、税额、开票人：页面/接口都没有，留空或画「—」
-      sellerTaxNo: "",
+      sellerName: seller.title,
+      // 销方税号取「页面配置 → 销方公司」里填的值；没填时票面画「—」
+      sellerTaxNo: seller.taxNo,
       items: items || [],
       totalAmount: total,
-      // 备注栏 = 销方默认地址电话/开户行账号 + 列表接口里手动填写的 remark
-      remark: buildPreviewRemark(applyCode, sellerName),
+      // 备注栏 = 销方公司的默认备注 + 列表接口里手动填写的 remark
+      remark: buildPreviewRemark(applyCode, seller.remark),
     };
   }
 
@@ -7868,7 +8165,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     );
     const sellerTaxLines = wrapPreviewLines(
       measure,
-      "统一社会信用代码/纳税人识别号：" + (data.sellerTaxNo || ""),
+      "统一社会信用代码/纳税人识别号：" + (data.sellerTaxNo || "—"),
       infoTextW,
       3
     );
