@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         发票-1.1全局页面
 // @namespace    https://tampermonkey.net/
-// @version      6.62
+// @version      6.63
 // @description  发票全局页面：优化SOA发票页面的表格布局，全局指的是通过左上角订单中心-订单开票进入的开票页面，需要自行手动维护对应的单位名称才可以正常显示。请在代码内搜索“文案替换表”自行配置。
 
 // @match        https://checkup-soa3.health-100.cn/*
@@ -162,7 +162,7 @@
   const DEFAULT_SELLERS = [
     {
       title: "新乡美年大健康管理有限公司高新门诊部",
-      taxNo: "",
+      taxNo: "91410700MA40LG8X3M",
       displayName: "高新（玫瑰园）",
       remark:
         "销售方地址:新乡市高新区化工路与牧野路交叉口西北角清韵花园（南区）3号楼; 电话:03735925777;\n" +
@@ -170,7 +170,7 @@
     },
     {
       title: "新乡美年大健康管理有限公司门诊部",
-      taxNo: "",
+      taxNo: "914107023174240121",
       displayName: "门诊部（宝龙）",
       remark:
         "销售方地址:新乡市红旗区辉龙阳光城怡苑11号楼; 电话:0373-5925777;\n" +
@@ -306,6 +306,14 @@
     // 销方公司（2026-12-17 从文案替换拆出，两页共用）：有独立配置就用；旧数据从文案替换里迁
     if (shared && Array.isArray(shared.sellers)) {
       SELLER_PROFILES = normalizeSellerProfiles(shared.sellers);
+      // 内置税号补齐：旧配置里税号留空的，按抬头套用内置默认税号（已填的不动）
+      SELLER_PROFILES.forEach((profile) => {
+        if (profile.taxNo) return;
+        const preset = DEFAULT_SELLERS.find(
+          (item) => item.taxNo && item.title === profile.title
+        );
+        if (preset) profile.taxNo = preset.taxNo;
+      });
     } else {
       migrateSellersFromTextReplace();
     }
