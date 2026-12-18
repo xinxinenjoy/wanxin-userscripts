@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         发票-1.2订单页面
 // @namespace    https://tampermonkey.net/soa-order-invoice/
-// @version      1.49
+// @version      1.54
 // @description  发票订单页面：优化SOA发票页面的表格布局，此脚本处理的是通过某个订单进入的开票页面。与全局开票脚本互不影响。
 
 // @match        https://checkup-soa3.health-100.cn/*
@@ -7898,8 +7898,8 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
        · 购方名称 + 税号、销方名称、商品明细（名称/单位/数量/单价/金额）取页面与详情接口的真实数据；
        · 销方全称优先「页面配置 → 销方公司」的完整抬头，其次 sellerTruth（详情响应 contractCompanyName），
          再退回显示简称；
-       · 销方税号取「页面配置 → 销方公司」填写的税号；发票号码 / 开票日期 / 税率 / 税额 / 开票人
-         页面与接口都没有 → 留空或「—」，绝不编造；标题带「（样张）」+ 斜水印 + 页脚声明，避免被当成正式发票；
+       · 销方税号取「页面配置 → 销方公司」填写的税号；发票号码 / 开票日期 / 开票人页面与接口都没有 → 留空，绝不编造；
+         税率/征收率「免税」、税额「***」按实票口径画；标题带「（样张）」+ 平铺背景水印，避免被当成正式发票；
        · 票面用 Canvas 2D 直接画（不引第三方库、不走 CDN）：同一张 canvas 既显示在弹窗里，
          也用来「保存 PNG / 复制图片」。 */
 
@@ -7978,10 +7978,8 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
   function formatPreviewMoney(value) {
     const num = Number(value);
     if (!Number.isFinite(num)) return "";
-    return num.toLocaleString("en-US", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    });
+    // 票面金额按实票口径不带千分位逗号（实票：11500.00）
+    return num.toFixed(2);
   }
 
   /* 画布换行：逐字符量宽，CJK 不分词正好合适；超过 maxLines 打省略号。
@@ -7997,8 +7995,15 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       for (const ch of clean) {
         const next = line + ch;
         if (line && ctx.measureText(next).width > maxWidth) {
-          lines.push(line);
-          line = ch;
+          // 行尾不留左括号/左引号：跟着下一个字一起挪到下一行（如「医疗服务（」/「（体检费）」）
+          const tail = line.match(/[（(「『【《〈〔［｛]+$/);
+          if (tail && tail[0].length < line.length) {
+            lines.push(line.slice(0, -tail[0].length));
+            line = tail[0] + ch;
+          } else {
+            lines.push(line);
+            line = ch;
+          }
         } else {
           line = next;
         }
@@ -8101,6 +8106,15 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     };
   }
 
+  /* 票面商品名称：详情接口 taxableName 只有「医疗服务（体检费）」，实际发票上的商品名称带税分类简称
+     「*生产生活服务*医疗服务（体检费）」（2026-12-18 用户确认）。只改预览绘制的名称，不动明细接口原值。 */
+  const PREVIEW_ITEM_TAX_PREFIX = "*生产生活服务*";
+  function formatPreviewItemName(name) {
+    const text = normText(name);
+    if (!text || text === "—" || text.startsWith("*")) return text;
+    return text.includes("医疗服务") ? PREVIEW_ITEM_TAX_PREFIX + text : text;
+  }
+
   function collectInvoicePreviewData(applyCode, items) {
     const row = readPreviewRow(applyCode);
     const total = (items || []).reduce(
@@ -8178,13 +8192,14 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       3
     );
     const lineH = 22;
-    const blockHeight = (lines) => (lines.length ? lines.length * lineH : 0);
-    const buyerH = blockHeight(buyerNameLines) + 2 + blockHeight(buyerTaxLines);
-    const sellerH = blockHeight(sellerNameLines) + 2 + blockHeight(sellerTaxLines);
-    const infoH = Math.max(92, Math.max(buyerH, sellerH) + 28);
+    // 购销方信息区：名称与税号两行之间留出一段空白（对齐实票版式）
+    const infoBlockH = (lineCount) => 74 + lineH * lineCount;
+    const buyerH = infoBlockH(buyerNameLines.length + buyerTaxLines.length);
+    const sellerH = infoBlockH(sellerNameLines.length + sellerTaxLines.length);
+    const infoH = Math.max(118, buyerH, sellerH);
 
-    // 明细表列宽（总和 = CW = 1132）
-    const colW = [360, 120, 76, 76, 110, 130, 130, 130];
+    // 明细表列宽（总和 = CW = 1132；按实票列宽比例：项目名称约 19%，其余列更均匀）
+    const colW = [210, 126, 134, 146, 151, 141, 136, 88];
     const colX = [X0];
     for (let i = 0; i < colW.length; i += 1) colX.push(colX[i] + colW[i]);
     const colCenter = (i) => colX[i] + colW[i] / 2;
@@ -8194,7 +8209,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const items = data.items || [];
     const itemLayouts = items.map((item) => {
       measure.font = bodyFont;
-      const lines = wrapPreviewLines(measure, item.name || "—", colW[0] - 20, 4);
+      const lines = wrapPreviewLines(measure, formatPreviewItemName(item.name) || "—", colW[0] - 20, 4);
       return {
         item,
         lines: lines.length ? lines : ["—"],
@@ -8202,7 +8217,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       };
     });
     const rowsTotalH = itemLayouts.reduce((sum, entry) => sum + entry.rawH, 0);
-    const bodyH = Math.max(210, rowsTotalH);
+    const bodyH = Math.max(228, rowsTotalH);
 
     const totalH = 40;
     const grandH = 42;
@@ -8240,6 +8255,46 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     ctx.lineWidth = 1;
     ctx.strokeRect(8.5, 8.5, W - 17, H - 17);
 
+    // 背景水印：整张票只留一条「描边镂空」大字（明显但不糊数据，画在正文之前）。
+    // 位置优先放在明细行下方 → 合计行上方的空白带；明细太多没空白带时回退票面正中斜放。
+    {
+      const text = "预览样张 · 非正式发票 · 仅作核对";
+      const strokeColor = "rgba(192, 57, 43, 0.26)";
+      const fillColor = "rgba(192, 57, 43, 0.05)";
+      const drawOutlined = (fontSize, cx, cy, angle) => {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(angle);
+        ctx.font = "700 " + fontSize + "px " + PREVIEW_FONT;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.lineJoin = "round";
+        ctx.lineWidth = Math.max(1.6, fontSize * 0.032);
+        ctx.fillStyle = fillColor;
+        ctx.fillText(text, 0, 0);
+        ctx.strokeStyle = strokeColor;
+        ctx.strokeText(text, 0, 0);
+        ctx.restore();
+      };
+
+      // 明细表体空白带：明细行画完处 → 合计行顶
+      const bandTop = tableTop + headH + rowsTotalH;
+      const bandH = totalTop - bandTop;
+      const availW = CW - 60;
+      ctx.save();
+      ctx.font = "700 64px " + PREVIEW_FONT;
+      const probeW = ctx.measureText(text).width;
+      ctx.restore();
+      let bandSize = 64;
+      if (probeW > availW) bandSize = Math.floor((64 * availW) / probeW);
+
+      if (itemLayouts.length && bandH >= bandSize + 20) {
+        drawOutlined(bandSize, X0 + CW / 2, bandTop + bandH / 2, 0);
+      } else {
+        drawOutlined(72, W / 2, H / 2, -Math.PI / 12);
+      }
+    }
+
     const strokeBox = (x, y, w, h, color) => {
       ctx.strokeStyle = color || PREVIEW_LINE;
       ctx.lineWidth = 1;
@@ -8265,7 +8320,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     // 标题：电子发票(普通发票)（样张）+ 下划线
     ctx.textAlign = "left";
     ctx.font = "500 36px " + PREVIEW_SERIF;
-    const titleMain = "电子发票(普通发票)";
+    const titleMain = "电子发票（普通发票）";
     const titleMainW = ctx.measureText(titleMain).width;
     ctx.font = "600 27px " + PREVIEW_FONT;
     const titleTag = "（样张）";
@@ -8277,8 +8332,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     ctx.font = "600 27px " + PREVIEW_FONT;
     ctx.fillStyle = "#c0392b";
     ctx.fillText(titleTag, titleX + titleMainW + 4, 74);
-    const ulHalf = Math.min(230, (titleMainW + titleTagW) / 2 + 12);
+    const ulHalf = Math.min(270, (titleMainW + titleTagW) / 2 + 18);
     hLine(W / 2 - ulHalf, W / 2 + ulHalf, 90, PREVIEW_BROWN, 2);
+    hLine(W / 2 - ulHalf, W / 2 + ulHalf, 95, PREVIEW_BROWN, 1);
 
     // 右上：发票号码 / 开票日期（未生成 → 留空）；页码
     ctx.font = bodyFont;
@@ -8286,7 +8342,6 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     ctx.textAlign = "right";
     ctx.fillText("发票号码：", X1 - 96, 44);
     ctx.fillText("开票日期：", X1 - 96, 72);
-    ctx.fillText("共1页 第1页", X1, infoTop - 10);
 
     // 购买方 / 销售方信息
     strokeBox(X0, infoTop, CW, infoH);
@@ -8312,12 +8367,12 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       ctx.font = bodyFont;
       ctx.fillStyle = PREVIEW_INK;
       ctx.textAlign = "left";
-      let y = top + 26;
+      let y = top + 34;
       nameLines.forEach((line) => {
         ctx.fillText(line, x, y);
         y += lineH;
       });
-      y += 2;
+      y += 32;
       taxLines.forEach((line) => {
         ctx.fillText(line, x, y);
         y += lineH;
@@ -8365,7 +8420,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       const priceText =
         item.unitPrice === null || item.unitPrice === undefined
           ? "—"
-          : formatPreviewMoney(item.unitPrice);
+          : formatPreviewMoney(item.unitPrice).replace(/\.00$/, "");
       const amountText = Number.isFinite(item.amount)
         ? formatPreviewMoney(item.amount)
         : "—";
@@ -8374,11 +8429,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       ctx.fillText(qtyText, colCenter(3), midY);
       ctx.fillText(priceText, colCenter(4), midY);
       ctx.fillText(amountText, colCenter(5), midY);
-      // 税率 / 税额接口不提供 → 画「—」，不猜「免税」
-      ctx.fillStyle = PREVIEW_MUTED;
-      ctx.fillText("—", colCenter(6), midY);
-      ctx.fillText("—", colCenter(7), midY);
-      ctx.fillStyle = PREVIEW_INK;
+      // 实票口径（2026-12-18 用户给实票确认）：医疗服务免税 → 税率/征收率「免税」、税额「***」
+      ctx.fillText("免税", colCenter(6), midY);
+      ctx.fillText("***", colCenter(7), midY);
       y += rawH;
     });
     if (!itemLayouts.length) {
@@ -8401,8 +8454,8 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       colX[6] - 18,
       totalTop + totalH / 2 + 5
     );
-    ctx.fillStyle = PREVIEW_MUTED;
-    ctx.fillText("—", X1 - 18, totalTop + totalH / 2 + 5);
+    ctx.fillStyle = PREVIEW_INK;
+    ctx.fillText("***", X1 - 18, totalTop + totalH / 2 + 5);
 
     // 价税合计（大写 / 小写）
     hLine(X0, X1, grandTop);
@@ -8412,7 +8465,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     ctx.textAlign = "center";
     ctx.fillText("价税合计（大写）", X0 + 135, grandTop + grandH / 2 + 5);
 
-    const upperText = toChineseUpperAmount(data.totalAmount);
+    const upperText = "⊗" + toChineseUpperAmount(data.totalAmount);
     ctx.textAlign = "left";
     ctx.fillStyle = PREVIEW_INK;
     ctx.font = bodyFont;
@@ -8445,26 +8498,11 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       ctx.fillText(line, X0 + labelCol + 14, remarkTop + 26 + index * lineH);
     });
 
-    // 开票人（未生成 → 留空）+ 页脚声明
+    // 开票人（未生成 → 留空）；核对提示已移到背景水印
     ctx.font = bodyFont;
     ctx.fillStyle = PREVIEW_BROWN;
     ctx.textAlign = "left";
     ctx.fillText("开票人：", X0 + 46, footerY);
-    ctx.font = "13px " + PREVIEW_FONT;
-    ctx.fillStyle = PREVIEW_MUTED;
-    ctx.textAlign = "right";
-    ctx.fillText("预览样张 · 非正式发票，仅作核对，不作为报销凭证", X1, footerY);
-
-    // 斜水印（很淡，不影响看内容，也防止被当成正式发票）
-    ctx.save();
-    ctx.translate(W / 2, H / 2);
-    ctx.rotate(-Math.PI / 12);
-    ctx.font = "700 78px " + PREVIEW_FONT;
-    ctx.fillStyle = "rgba(190, 70, 55, 0.045)";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText("预览样张 · 非正式发票", 0, 0);
-    ctx.restore();
   }
 
   function ensureInvoicePreviewModal() {
