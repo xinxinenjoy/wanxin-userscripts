@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         发票-1.1全局页面
 // @namespace    https://tampermonkey.net/
-// @version      6.68
+// @version      6.70
 // @description  发票全局页面：优化SOA发票页面的表格布局，全局指的是通过左上角订单中心-订单开票进入的开票页面，需要自行手动维护对应的单位名称才可以正常显示。请在代码内搜索“文案替换表”自行配置。
 
 // @match        https://checkup-soa3.health-100.cn/*
@@ -367,10 +367,12 @@
         所以命中缓存不等于可信 —— 还要过一道 detailStaleReasons()。
      ⚠️ 1.1 和 1.2 共用这一个 key，在全局页拉过的行，进订单页直接命中。 */
   const DETAIL_STORE_KEY = "tm-fapiao-detail-store";
-  /* v3（2026-11-21）：条目里多存一份「拉取当时那行的发票金额」当指纹。
+  /* v4（2026-12-19）：条目里补存 规格型号 / 商品编号 / 商品税率（预览票面要显示完整明细），
+     v3 旧条目没这些字段 → 整份作废、按队列重拉一遍。
+     v3（2026-11-21）：条目里多存一份「拉取当时那行的发票金额」当指纹。
      起因：发票被重新编辑（检中修改 / 同票改明细）后 applyCode 不变、明细却变了，
      只靠 30 天 TTL 命中缓存就会一直显示旧小字。列表金额是当场唯一能对上的真值。 */
-  const DETAIL_STORE_VERSION = 3;
+  const DETAIL_STORE_VERSION = 4;
   /* 失效判定（2026-11-21 用户口径）：下面四种都算「可能变过」，都要重拉 ——
        amount  金额变了（当场能对上的硬信号）
        sum     单条明细的合计 ≠ 列表金额（金额没变、明细被改）
@@ -6748,6 +6750,11 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       // 而且真实业务里「0 人」的发票行没有意义（2026-10-27 实测确有 qty=0 的数据，
       // 不拦的话金额格小字会显示成孤零零一个「0」）。
       const usableQty = safeQty && safeQty > 0 ? safeQty : null;
+      const rawRate = item && item.taxRate;
+      const taxRate =
+        rawRate === null || rawRate === undefined || rawRate === ""
+          ? null
+          : Number(rawRate);
       const amount = Number(item && item.amount);
 
       return {
@@ -6757,6 +6764,10 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
         // 单价 = 本行价税合计 / 数量；数量为 0 或缺失就没有单价
         unitPrice: usableQty ? (Number.isFinite(amount) ? amount / usableQty : null) : null,
         amount: Number.isFinite(amount) ? amount : 0,
+        // 2026-12-19：预览票面要显示申请明细里的这两项 + 税率（详情接口实测都有）
+        specifications: normText(item && item.specifications),
+        code: normText(item && item.taxableCode),
+        taxRate: Number.isFinite(taxRate) ? taxRate : null,
       };
     });
   }
@@ -6793,6 +6804,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
           item.qty,
           item.unitPrice,
           item.amount,
+          item.specifications || "",
+          item.code || "",
+          Number.isFinite(item.taxRate) ? item.taxRate : null,
         ]),
       };
     });
@@ -6835,9 +6849,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       const raw = localStorage.getItem(DETAIL_STORE_KEY);
       if (!raw) return;
       const data = JSON.parse(raw);
-      // ⚠️ 只认 v3：v2 条目没有金额指纹，没法判断里面的旧明细还可不可信 ——
-      //    要是「补记当前金额 + 继续用旧明细」，反而会把错的值永久固化（升级第一屏必踩）。
-      //    所以 v2 整份作废，升级后首屏按正常队列重拉一遍（50 行 × 70ms ≈ 3.5s，一次性）。
+      // ⚠️ 只认当前版本 v4：v2 条目没有金额指纹，v3 没规格型号 / 商品编号 / 商品税率 ——
+      //    旧条目没法判断还可不可信，继续用会把错的值永久固化（升级第一屏必踩）。
+      //    所以旧版整份作废，升级后首屏按正常队列重拉一遍（50 行 × 70ms ≈ 3.5s，一次性）。
       if (!data || data.v !== DETAIL_STORE_VERSION || !data.items) return;
 
       const now = Date.now();
@@ -6851,6 +6865,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
           qty: Number.isFinite(row[2]) ? row[2] : null,
           unitPrice: Number.isFinite(row[3]) ? row[3] : null,
           amount: Number.isFinite(row[4]) ? row[4] : 0,
+          specifications: typeof row[5] === "string" ? row[5] : "",
+          code: typeof row[6] === "string" ? row[6] : "",
+          taxRate: Number.isFinite(row[7]) ? row[7] : null,
         }));
 
         detailCache.set(code, {
@@ -8355,13 +8372,32 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const tableTop = infoTop + infoH + 6;
     const headH = 38;
     const items = data.items || [];
+    // 票面税率/税额口径：商品税率 0（或缺省）→ 免税 + 税额「***」（实票口径，2026-12-18）；
+    // 正数税率 → 按价税合计价税分离算不含税金额与税额。
+    const resolveItemTax = (item) => {
+      const amount = Number.isFinite(item.amount) ? item.amount : 0;
+      const rate = Number.isFinite(item.taxRate) ? item.taxRate : 0;
+      if (!(rate > 0)) {
+        return { rateText: "免税", baseAmount: amount, taxAmount: null, taxText: "***" };
+      }
+      const baseAmount = Math.round((amount / (1 + rate / 100)) * 100) / 100;
+      const taxAmount = Math.round((amount - baseAmount) * 100) / 100;
+      return {
+        rateText: formatQty(rate) + "%",
+        baseAmount,
+        taxAmount,
+        taxText: formatPreviewMoney(taxAmount),
+      };
+    };
     const itemLayouts = items.map((item) => {
       measure.font = bodyFont;
-      const lines = wrapPreviewLines(measure, formatPreviewItemName(item.name) || "—", colW[0] - 20, 4);
+      const baseLines = wrapPreviewLines(measure, formatPreviewItemName(item.name) || "—", colW[0] - 20, 4);
+      const lines = baseLines.length ? baseLines : ["—"];
       return {
         item,
-        lines: lines.length ? lines : ["—"],
-        rawH: Math.max(40, (lines.length || 1) * lineH + 16),
+        lines,
+        tax: resolveItemTax(item),
+        rawH: Math.max(40, lines.length * lineH + 16),
       };
     });
     const rowsTotalH = itemLayouts.reduce((sum, entry) => sum + entry.rawH, 0);
@@ -8553,33 +8589,51 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const bodyTop = y;
     ctx.fillStyle = PREVIEW_INK;
     itemLayouts.forEach((entry) => {
-      const { item, lines, rawH } = entry;
-      ctx.font = bodyFont;
+      const { item, lines, tax, rawH } = entry;
       ctx.textAlign = "left";
-      const firstY = y + (rawH - lines.length * lineH) / 2 + 15;
+      const nameBlockH = lines.length * lineH;
+      const firstY = y + (rawH - nameBlockH) / 2 + 15;
+      ctx.font = bodyFont;
+      ctx.fillStyle = PREVIEW_INK;
       lines.forEach((line, index) => {
         ctx.fillText(line, colX[0] + 10, firstY + index * lineH);
       });
       ctx.textAlign = "center";
       const midY = y + rawH / 2 + 5;
+      const specText = item.specifications ? item.specifications : "—";
       const unitText = item.unit ? item.unit : "—";
       const qtyText =
         item.qty === null || item.qty === undefined ? "—" : formatQty(item.qty);
+      // 单价取不含税金额 / 数量（免税时与价税合计 / 数量相同）
+      const priceValue =
+        item.qty && item.qty > 0 && Number.isFinite(tax.baseAmount)
+          ? tax.baseAmount / item.qty
+          : item.unitPrice;
       const priceText =
-        item.unitPrice === null || item.unitPrice === undefined
+        priceValue === null || priceValue === undefined
           ? "—"
-          : formatPreviewMoney(item.unitPrice).replace(/\.00$/, "");
+          : formatPreviewMoney(priceValue).replace(/\.00$/, "");
       const amountText = Number.isFinite(item.amount)
-        ? formatPreviewMoney(item.amount)
+        ? formatPreviewMoney(tax.baseAmount)
         : "—";
       ctx.fillStyle = PREVIEW_INK;
+      // 规格型号（详情接口 specifications，如「无」）；过长折两行，别压到单位列
+      measure.font = bodyFont;
+      const specLines = wrapPreviewLines(measure, specText, colW[1] - 10, 2);
+      if (specLines.length <= 1) {
+        ctx.fillText(specLines[0] || "—", colCenter(1), midY);
+      } else {
+        const specTop = y + rawH / 2 - ((specLines.length - 1) * 15) / 2 + 5;
+        specLines.forEach((line, index) => {
+          ctx.fillText(line, colCenter(1), specTop + index * 15);
+        });
+      }
       ctx.fillText(unitText, colCenter(2), midY);
       ctx.fillText(qtyText, colCenter(3), midY);
       ctx.fillText(priceText, colCenter(4), midY);
       ctx.fillText(amountText, colCenter(5), midY);
-      // 实票口径（2026-12-18 用户给实票确认）：医疗服务免税 → 税率/征收率「免税」、税额「***」
-      ctx.fillText("免税", colCenter(6), midY);
-      ctx.fillText("***", colCenter(7), midY);
+      ctx.fillText(tax.rateText, colCenter(6), midY);
+      ctx.fillText(tax.taxText, colCenter(7), midY);
       y += rawH;
     });
     if (!itemLayouts.length) {
@@ -8595,15 +8649,23 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     ctx.fillStyle = PREVIEW_BROWN;
     ctx.textAlign = "center";
     ctx.fillText("合　计", X0 + 120, totalTop + totalH / 2 + 5);
+    // 合计金额 = 各明细不含税金额之和（免税时等于价税合计）；全免税 → 合计税额「***」
+    const sumBase = itemLayouts.reduce((sum, entry) => sum + entry.tax.baseAmount, 0);
+    const taxedEntries = itemLayouts.filter((entry) => entry.tax.taxAmount !== null);
+    const totalTaxText = taxedEntries.length
+      ? formatPreviewMoney(
+          taxedEntries.reduce((sum, entry) => sum + entry.tax.taxAmount, 0)
+        )
+      : "***";
     ctx.fillStyle = PREVIEW_INK;
     ctx.textAlign = "right";
     ctx.fillText(
-      "¥" + formatPreviewMoney(data.totalAmount),
+      "¥" + formatPreviewMoney(sumBase),
       colX[6] - 18,
       totalTop + totalH / 2 + 5
     );
     ctx.fillStyle = PREVIEW_INK;
-    ctx.fillText("***", X1 - 18, totalTop + totalH / 2 + 5);
+    ctx.fillText(totalTaxText, X1 - 18, totalTop + totalH / 2 + 5);
 
     // 价税合计（大写 / 小写）
     hLine(X0, X1, grandTop);
@@ -8894,8 +8956,8 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const modal = document.getElementById(PREVIEW_MODAL_ID);
     if (!modal || !modal.classList.contains("is-shown")) return;
     if (!previewCurrent || previewCurrent.applyCode !== applyCode) return;
-    const items = getCachedDetail(applyCode);
-    if (!items || !items.length) return;
+    // 明细缓存被清掉 / 刷新后变空也照画（空表体显示「无商品明细」），别把旧票面留在弹窗里
+    const items = getCachedDetail(applyCode) || [];
     const canvas = modal.querySelector(".tm-pv-canvas");
     if (!canvas) return;
     const data = collectInvoicePreviewData(applyCode, items);
@@ -9287,9 +9349,16 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
      · 第一次看到这一行只建基线；
      · 后续响应里字段值变了（changed）⇒ 丢弃该行明细缓存重拉 + 清行签名重画 + 预览弹窗同步；
      · 只是后到的响应补齐了之前没有的字段（added）⇒ 只重画与刷新预览，不白重拉明细。 */
-  const ROW_CUSTOMER_KEYS = ["customerCompanyName", "customerName", "buyerCompanyName"];
+  // 订单页列表接口（queryByOrderCode）返回 snake_case，合并页列表与详情接口是 camelCase —— 两套都认
+  const ROW_CUSTOMER_KEYS = [
+    "customerCompanyName",
+    "customer_company_name",
+    "customerName",
+    "buyerCompanyName",
+  ];
   const ROW_TAX_KEYS = [
     "customerTaxpayerNumber",
+    "customer_taxpayer_number",
     "customerTaxNumber",
     "customerTaxNo",
     "customerTaxpayerNo",
@@ -9299,6 +9368,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     "buyerTaxpayerNo",
     "buyerTaxNo",
   ];
+  const ROW_AMOUNT_KEYS = ["invoiceAmount", "invoice_amount"];
 
   function normalizeSnapshotAmount(value) {
     if (value === null || value === undefined || value === "") return null;
@@ -9392,10 +9462,18 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     if (!applyCode || !patch) return false;
     const keys = Object.keys(patch);
     if (!keys.length) return false;
+    // 详情响应也带 remark（备注栏）：同步给预览备注，备注改完重拉详情后预览立刻跟着变
+    let remarkChanged = false;
+    if (Object.prototype.hasOwnProperty.call(patch, "remark")) {
+      if (invoiceRemarks.get(applyCode) !== patch.remark) {
+        invoiceRemarks.set(applyCode, patch.remark);
+        remarkChanged = true;
+      }
+    }
     const prev = rowSnapshot.get(applyCode) || null;
     if (!prev) {
       rowSnapshot.set(applyCode, { ...patch });
-      return false;
+      return remarkChanged;
     }
     const next = { ...prev };
     let changed = false;
@@ -9409,7 +9487,13 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       }
     });
     rowSnapshot.set(applyCode, next);
-    if (!changed) return false;
+    if (!changed) {
+      // 快照值看着没变、但备注 map 变了（比如只差首尾空白）：预览还是要重画
+      if (!remarkChanged) return false;
+      refreshOpenInvoicePreview(applyCode);
+      scheduleWork(false);
+      return true;
+    }
     const row = findRowByApplyCode(applyCode);
     if (row) {
       rowSig.delete(row);
@@ -9427,9 +9511,13 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
 
   function readRowSnapshotPatch(value) {
     const patch = {};
-    if (typeof value.contractCompanyName === "string" && value.contractCompanyName) {
-      patch.seller = value.contractCompanyName;
-    }
+    const sellerName =
+      typeof value.contractCompanyName === "string" && value.contractCompanyName
+        ? value.contractCompanyName
+        : typeof value.contract_company_name === "string" && value.contract_company_name
+          ? value.contract_company_name
+          : "";
+    if (sellerName) patch.seller = sellerName;
     for (const key of ROW_CUSTOMER_KEYS) {
       if (
         Object.prototype.hasOwnProperty.call(value, key) &&
@@ -9451,9 +9539,17 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
         break;
       }
     }
-    if (Object.prototype.hasOwnProperty.call(value, "invoiceAmount")) {
-      const amount = normalizeSnapshotAmount(value.invoiceAmount);
-      if (amount !== null) patch.amount = amount;
+    for (const key of ROW_AMOUNT_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+      const amount = normalizeSnapshotAmount(value[key]);
+      if (amount !== null) {
+        patch.amount = amount;
+        break;
+      }
+    }
+    // 备注栏：详情接口带 remark、订单页列表行也带 remark —— 备注改了要能触发刷新 / 预览
+    if (Object.prototype.hasOwnProperty.call(value, "remark")) {
+      patch.remark = typeof value.remark === "string" ? value.remark : "";
     }
     return patch;
   }
@@ -9470,10 +9566,20 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       return changed;
     }
 
-    const code = value.applyCode;
-    const name = value.contractCompanyName;
+    const code =
+      typeof value.applyCode === "string" && value.applyCode
+        ? value.applyCode
+        : typeof value.apply_code === "string" && value.apply_code
+          ? value.apply_code
+          : "";
+    const name =
+      typeof value.contractCompanyName === "string" && value.contractCompanyName
+        ? value.contractCompanyName
+        : typeof value.contract_company_name === "string" && value.contract_company_name
+          ? value.contract_company_name
+          : "";
 
-    if (typeof code === "string" && code) {
+    if (code) {
       const patch = readRowSnapshotPatch(value);
 
       if (typeof name === "string" && name && sellerTruth.get(code) !== name) {
@@ -9487,7 +9593,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
         remarkPatch = typeof value.remark === "string" ? value.remark : "";
       } else if (
         Object.prototype.hasOwnProperty.call(value, "invoiceApplyId") ||
-        Object.prototype.hasOwnProperty.call(value, "statusName")
+        Object.prototype.hasOwnProperty.call(value, "invoice_apply_id") ||
+        Object.prototype.hasOwnProperty.call(value, "statusName") ||
+        Object.prototype.hasOwnProperty.call(value, "status_name")
       ) {
         // 列表行没有 remark 键 = 这张票的备注栏为空（避免改回空后还留着旧文本）
         remarkPatch = "";
@@ -9520,7 +9628,12 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
 
   function readSellerTruthFromText(text) {
     if (!text || text.length < 10 || text.length > 2000000) return false;
-    if (text.indexOf("contractCompanyName") === -1) return false;
+    if (
+      text.indexOf("contractCompanyName") === -1 &&
+      text.indexOf("contract_company_name") === -1
+    ) {
+      return false;
+    }
 
     try {
       return recordSellerTruth(JSON.parse(text), 0);
