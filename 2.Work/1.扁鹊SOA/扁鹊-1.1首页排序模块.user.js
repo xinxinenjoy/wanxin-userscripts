@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         扁鹊-1.1首页模块排序
 // @namespace    https://tampermonkey.net/
-// @version      5.1
-// @description  SOA首页模块排序：支持网页原始顺序/脚本排序两种图标方案，并支持拖拽保存、列数、模块宽度及列间距设置；新增多账号登录态保存、备注、有效期续期与一键切换，门户顶栏/登录页提供账号菜单。
+// @version      5.2
+// @description  SOA首页模块排序：支持网页原始顺序/脚本排序两种图标方案，并支持拖拽保存、列数、模块宽度及列间距设置；自动保存当前登录态，关闭浏览器后重新打开自动恢复。
 
 // @match        *://*home.health-100.cn/*
 // @grant        GM_cookie
@@ -108,9 +108,7 @@
     accountEntryLogin: "__soa_account_entry_login",
     accountMenu: "__soa_account_menu",
     loginStatus: "__soa_login_status",
-    loginAccounts: "__soa_login_accounts",
-    accountFeedback: "__soa_login_feedback",
-    loginPrompt: "__soa_login_save_prompt"
+    accountFeedback: "__soa_login_feedback"
   };
 
   const CLS = {
@@ -188,45 +186,37 @@
   }
 
   /* =========================================================
-   * 3.5 多账号登录态持久化（GM_cookie + GM 存储）
+   * 3.5 登录态保存与恢复（GM_cookie + GM 存储）
    * ========================================================= */
 
-  // 登录凭证 gToken_prod 是 HttpOnly + Session Cookie，document.cookie 读不到也写不了，
-  // 因此使用 Tampermonkey 的 GM_cookie 读写，并保存到脚本私有存储（GM_setValue）。
-  // v5.0：保存多个账号、支持备注、切换账号、显示有效期并自动续期。
+  // gToken_prod 是 HttpOnly + Session Cookie：关闭浏览器后会被清掉。
+  // 这里只做一件事：登录后保存当前 Cookie 快照，关闭浏览器再打开时自动恢复；
+  // 不做多账号、备注、有效期倒计时、续期或切换账号。
   const LOGIN = {
-    vaultKey: "__soa_login_vault_v2",
+    stateKey: "__soa_login_state_v1",
+    legacyVaultKey: "__soa_login_vault_v2",
     legacyBackupKey: "__soa_login_cookie_backup_v1",
-    suppressKey: "__soa_login_cookie_suppress_v1",
+    legacySuppressKey: "__soa_login_cookie_suppress_v1",
     tabAuthFlag: "__soa_login_tab_authenticated",
+    restoreGuardKey: "__soa_login_restore_attempted",
     coreCookieName: "gToken_prod",
     userIdNames: ["userId_prod", "userId_dr"],
     authNames: ["gToken_prod", "userId_prod", "userId_dr"],
     ignoreNames: ["acw_tc", "aliyungf_tc"],
     domain: "health-100.cn",
     listUrl: "https://home.health-100.cn/",
-    ttlMs: 30 * 24 * 60 * 60 * 1000,
-    syncIntervalMs: 60 * 1000,
-    uiTickMs: 15 * 1000,
-    retryGuardMs: 60 * 1000,
-    loginRouteProbeMs: 4000,
-    maxAccounts: 12
+    cookieKeepMs: 180 * 24 * 60 * 60 * 1000,
+    checkIntervalMs: 1500,
+    syncIntervalMs: 60 * 1000
   };
-
-  const RENEW_MIN_INTERVAL_MS = 5 * 60 * 1000;
 
   let loginPersistUnavailable = false;
   let loginCookieAccessBlocked = false;
   let loginCookieAccessWarned = false;
   let loginSyncing = false;
-  let loginSwitching = false;
-  let pendingLoginCandidate = null;
-  let editingRemarkAccountId = "";
-  let loginUiTickBound = false;
-  let loginRouteProbeAt = 0;
-  let loginRouteProbeBusy = false;
-  let lastVisibleUserId = "";
   let sessionSawAuth = false;
+  let lastVisibleUserId = "";
+  let suppressedLoginFingerprint = "";
 
   function isLoginPersistenceAvailable() {
     return (
@@ -260,26 +250,6 @@
     return new Promise((resolve, reject) => {
       try {
         GM_cookie.set(details, error => {
-          if (error) {
-            reject(error instanceof Error ? error : new Error(String(error)));
-            return;
-          }
-          resolve();
-        });
-      } catch (error) {
-        reject(error);
-      }
-    });
-  }
-
-  function gmCookieDelete(details) {
-    return new Promise((resolve, reject) => {
-      try {
-        if (typeof GM_cookie.delete !== "function") {
-          resolve();
-          return;
-        }
-        GM_cookie.delete(details, error => {
           if (error) {
             reject(error instanceof Error ? error : new Error(String(error)));
             return;
@@ -333,126 +303,82 @@
     return details;
   }
 
-  function snapshotLoginCookies(cookies) {
-    return cookies.map(cookie => ({
-      name: cookie.name,
-      value: cookie.value,
-      domain: cookie.domain,
-      path: cookie.path || "/",
-      secure: Boolean(cookie.secure),
-      httpOnly: Boolean(cookie.httpOnly),
-      sameSite: cookie.sameSite
-    }));
+  function serializeAuthCookies(cookies) {
+    return cookies
+      .filter(
+        cookie =>
+          cookie &&
+          cookie.name &&
+          isLoginAuthCookie(cookie) &&
+          typeof cookie.value === "string" &&
+          cookie.value !== ""
+      )
+      .map(cookie => ({
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain || `.${LOGIN.domain}`,
+        path: cookie.path || "/",
+        secure: Boolean(cookie.secure),
+        httpOnly: Boolean(cookie.httpOnly),
+        ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {})
+      }));
   }
 
-  function loginFingerprint(cookies) {
+  function cookieFingerprint(cookies) {
     return cookies
-      .map(cookie => {
-        return [
+      .map(cookie =>
+        [
           cookie.name,
           cookie.value,
-          cookie.domain,
-          cookie.path
-        ].join("=");
-      })
+          cookie.domain || "",
+          cookie.path || ""
+        ].join("=")
+      )
       .sort()
       .join("\u001f");
   }
 
-  function hashString(str) {
-    let h1 = 0x811c9dc5;
-    let h2 = 0x9e3779b9;
-    const text = String(str || "");
-
-    for (let i = 0; i < text.length; i++) {
-      const code = text.charCodeAt(i);
-      h1 ^= code;
-      h1 = Math.imul(h1, 0x01000193);
-      h2 = Math.imul(h2 ^ code, 0x85ebca6b);
-    }
-
-    return (
-      (h1 >>> 0).toString(16).padStart(8, "0") +
-      (h2 >>> 0).toString(16).padStart(8, "0")
-    );
-  }
-
-  function loginFingerprintHash(cookies) {
-    return hashString(loginFingerprint(cookies));
-  }
-
-  function readIdentityFromCookies(cookies) {
+  function readAuthUserId(cookies) {
     const list = Array.isArray(cookies) ? cookies : [];
-    const userIdCookie =
+    const userCookie =
       list.find(cookie => cookie.name === "userId_prod" && cookie.value) ||
       list.find(cookie => cookie.name === "userId_dr" && cookie.value);
-    const userId = userIdCookie ? String(userIdCookie.value) : "";
-    const coreCookie = list.find(
+    return userCookie ? String(userCookie.value) : "";
+  }
+
+  function hasAuthCore(cookies) {
+    return cookies.some(
       cookie =>
         cookie.name === LOGIN.coreCookieName && cookie.value
     );
-    const id = userId
-      ? `u:${userId}`
-      : coreCookie
-        ? `t:${hashString(String(coreCookie.value))}`
-        : "";
-
-    return { id, userId };
   }
 
-  function maskAccountText(raw) {
-    const text = String(raw || "").trim();
-    if (!text) return "";
-
-    if (/^1\d{10}$/.test(text)) {
-      return `${text.slice(0, 3)}****${text.slice(-4)}`;
-    }
-
-    if (/^[^@\s]+@[^@\s]+$/.test(text)) {
-      const [name, domain] = text.split("@");
-      return `${name.slice(0, 2)}***@${domain}`;
-    }
-
-    if (text.length > 6) {
-      return `${text.slice(0, 2)}****${text.slice(-2)}`;
-    }
-
-    return text;
+  function hasAuthUser(cookies) {
+    return cookies.some(
+      cookie =>
+        (cookie.name === "userId_prod" ||
+          cookie.name === "userId_dr") &&
+        cookie.value
+    );
   }
 
-  function readDomAccountIdentity() {
+  function readDomAccountName() {
     try {
-      if (typeof document === "undefined") return null;
-
+      if (typeof document === "undefined") return "";
       const nav = document.querySelector(".layout-nav");
-      if (!nav) return null;
-
-      let name = "";
+      if (!nav) return "";
 
       for (const span of nav.querySelectorAll(":scope > span")) {
         if (span.classList.contains("ivu-avatar")) continue;
         const text = (span.textContent || "").trim();
         if (text && !/^账号[:：]/.test(text)) {
-          name = text.slice(0, 20);
-          break;
+          return text.slice(0, 20);
         }
       }
-
-      let account = "";
-      for (const el of nav.querySelectorAll("span, div, li, p")) {
-        if (el.children.length) continue;
-        const text = (el.textContent || "").trim();
-        if (/^账号[:：]/.test(text)) {
-          account = text.replace(/^账号[:：]\s*/, "").trim().slice(0, 40);
-          break;
-        }
-      }
-
-      if (!name && !account) return null;
-      return { name, account };
     } catch {
-      return null;
+      // 忽略
     }
+    return "";
   }
 
   function isLoginRoute() {
@@ -491,622 +417,140 @@
     );
   }
 
-  /* ---------- 账号库（GM 私有存储） ---------- */
+  /* ---------- 单份登录态存储 ---------- */
 
-  function createEmptyLoginVault() {
-    return { version: 2, accounts: [], lastActiveId: "" };
-  }
-
-  function sanitizeLoginAccount(account) {
-    if (!account || typeof account !== "object") return null;
-
-    const id = String(account.id || "").trim();
-    if (!id) return null;
-
-    const cookies = Array.isArray(account.cookies)
-      ? account.cookies
-          .filter(
-            cookie =>
-              cookie &&
-              cookie.name &&
-              typeof cookie.value === "string"
-          )
-          .map(cookie => ({
-            name: cookie.name,
-            value: cookie.value,
-            domain: cookie.domain || `.${LOGIN.domain}`,
-            path: cookie.path || "/",
-            secure: Boolean(cookie.secure),
-            httpOnly: Boolean(cookie.httpOnly),
-            sameSite: cookie.sameSite
-          }))
-      : [];
-
-    if (!cookies.length) return null;
-
-    const positiveNumber = value => {
-      const number = Number(value);
-      return Number.isFinite(number) && number > 0 ? number : 0;
-    };
+  function normalizeLoginState(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const cookies = serializeAuthCookies(
+      Array.isArray(raw.cookies) ? raw.cookies : []
+    );
+    if (!hasAuthCore(cookies)) return null;
 
     return {
-      id,
-      userId: String(account.userId || ""),
-      fingerprint: String(account.fingerprint || ""),
-      label: String(account.label || "").slice(0, 24),
-      maskedAccount: String(account.maskedAccount || "").slice(0, 40),
-      remark: String(account.remark || "").slice(0, 24),
+      version: 1,
+      userId: String(raw.userId || readAuthUserId(cookies) || ""),
+      label: String(raw.label || "").trim().slice(0, 24),
       cookies,
-      loginAt: positiveNumber(account.loginAt),
-      lastSeenAt: positiveNumber(account.lastSeenAt),
-      renewedAt: positiveNumber(account.renewedAt),
-      expiresAt: positiveNumber(account.expiresAt),
-      invalidAt: positiveNumber(account.invalidAt),
-      lastRestoreAttemptAt: positiveNumber(
-        account.lastRestoreAttemptAt
-      ),
-      labelFromDom: Boolean(account.labelFromDom)
+      savedAt: Number.isFinite(Number(raw.savedAt))
+        ? Number(raw.savedAt)
+        : 0
     };
   }
 
-  function normalizeLoginVault(data) {
-    const vault = createEmptyLoginVault();
-    if (!data || !Array.isArray(data.accounts)) return vault;
-
-    const seen = new Set();
-
-    for (const raw of data.accounts) {
-      const account = sanitizeLoginAccount(raw);
-      if (!account || seen.has(account.id)) continue;
-
-      seen.add(account.id);
-      vault.accounts.push(account);
-
-      if (vault.accounts.length >= LOGIN.maxAccounts) break;
-    }
-
-    const lastActiveId = String(data.lastActiveId || "");
-    vault.lastActiveId = vault.accounts.some(
-      account => account.id === lastActiveId
-    )
-      ? lastActiveId
-      : "";
-
-    return vault;
-  }
-
-  function writeLoginVault(vault) {
+  function writeLoginState(state) {
     try {
-      GM_setValue(LOGIN.vaultKey, JSON.stringify(vault));
+      GM_setValue(LOGIN.stateKey, JSON.stringify(state));
       return true;
     } catch (error) {
-      console.warn("[SOA布局] 登录账号库写入失败：", error);
+      console.warn("[SOA布局] 保存登录态失败：", error);
       return false;
     }
   }
 
-  function parseLegacyLoginBackup() {
-    try {
-      const raw = GM_getValue(LOGIN.legacyBackupKey, "");
-      if (!raw) return null;
-
-      const data = typeof raw === "string" ? JSON.parse(raw) : raw;
-      if (!data || !Array.isArray(data.cookies) || !data.cookies.length) {
-        return null;
+  function cleanupLegacyLoginData() {
+    for (const key of [
+      LOGIN.legacyVaultKey,
+      LOGIN.legacyBackupKey,
+      LOGIN.legacySuppressKey
+    ]) {
+      try {
+        GM_deleteValue(key);
+      } catch {
+        // 忽略
       }
-      return data;
-    } catch {
-      return null;
     }
   }
 
-  function migrateLegacyLoginVault() {
-    const legacy = parseLegacyLoginBackup();
-    if (!legacy) return null;
-
-    const authCookies = legacy.cookies
-      .filter(
-        cookie =>
-          cookie &&
-          cookie.name &&
-          typeof cookie.value === "string"
-      )
-      .filter(isLoginAuthCookie);
-
-    if (
-      !authCookies.some(
-        cookie =>
-          cookie.name === LOGIN.coreCookieName && cookie.value
-      )
-    ) {
-      return null;
-    }
-
-    const identity = readIdentityFromCookies(authCookies);
-    if (!identity.id) return null;
-
-    const now = Date.now();
-    const savedAt =
-      Number.isFinite(Number(legacy.savedAt)) &&
-      Number(legacy.savedAt) > 0
-        ? Number(legacy.savedAt)
-        : now;
-    const expiresAt =
-      Number.isFinite(Number(legacy.expiresAt)) &&
-      Number(legacy.expiresAt) > savedAt
-        ? Number(legacy.expiresAt)
-        : savedAt + LOGIN.ttlMs;
-
-    const account = sanitizeLoginAccount({
-      id: identity.id,
-      userId: identity.userId,
-      fingerprint: loginFingerprintHash(authCookies),
-      label: "",
-      maskedAccount: "",
-      remark: "",
-      cookies: authCookies,
-      loginAt: savedAt,
-      lastSeenAt: savedAt,
-      renewedAt: savedAt,
-      expiresAt,
-      invalidAt: 0,
-      lastRestoreAttemptAt: Number(legacy.lastRestoreAttemptAt) || 0,
-      labelFromDom: false
-    });
-
-    if (!account) return null;
-
-    const vault = createEmptyLoginVault();
-    vault.accounts.push(account);
-    vault.lastActiveId = account.id;
-    return vault;
-  }
-
-  function readLoginVault() {
-    let raw = "";
-
+  function migrateLegacyLoginState() {
+    // v5.0/v5.1 多账号账号库：只取上次使用的账号（或第一条）。
     try {
-      raw = GM_getValue(LOGIN.vaultKey, "");
+      const rawVault = GM_getValue(LOGIN.legacyVaultKey, "");
+      if (rawVault) {
+        const vault =
+          typeof rawVault === "string" ? JSON.parse(rawVault) : rawVault;
+        const list = Array.isArray(vault?.accounts)
+          ? vault.accounts
+          : [];
+        const account =
+          list.find(item => item?.id === vault?.lastActiveId) ||
+          list.find(item => Array.isArray(item?.cookies) && item.cookies.length) ||
+          null;
+        if (account) {
+          const state = normalizeLoginState({
+            userId: account.userId,
+            label: account.label || account.remark || "",
+            cookies: account.cookies,
+            savedAt: account.lastSeenAt || account.loginAt || Date.now()
+          });
+          if (state) return state;
+        }
+      }
+    } catch {
+      // 忽略
+    }
+
+    // v5.0 之前的单份备份。
+    try {
+      const rawBackup = GM_getValue(LOGIN.legacyBackupKey, "");
+      if (rawBackup) {
+        const data =
+          typeof rawBackup === "string"
+            ? JSON.parse(rawBackup)
+            : rawBackup;
+        if (data && Array.isArray(data.cookies)) {
+          const state = normalizeLoginState({
+            cookies: data.cookies,
+            savedAt: data.savedAt || Date.now()
+          });
+          if (state) return state;
+        }
+      }
+    } catch {
+      // 忽略
+    }
+
+    return null;
+  }
+
+  function readLoginState() {
+    let raw = "";
+    try {
+      raw = GM_getValue(LOGIN.stateKey, "");
     } catch (error) {
-      console.warn("[SOA布局] 登录账号库读取失败：", error);
+      console.warn("[SOA布局] 读取登录态失败：", error);
+      return null;
     }
 
     if (raw) {
       try {
         const data = typeof raw === "string" ? JSON.parse(raw) : raw;
-        return normalizeLoginVault(data);
+        return normalizeLoginState(data);
       } catch (error) {
-        console.warn("[SOA布局] 登录账号库解析失败：", error);
-        return createEmptyLoginVault();
+        console.warn("[SOA布局] 解析登录态失败：", error);
+        return null;
       }
     }
 
-    const migrated = migrateLegacyLoginVault();
-    if (migrated) {
-      if (writeLoginVault(migrated)) {
-        try {
-          GM_deleteValue(LOGIN.legacyBackupKey);
-        } catch {
-          // 忽略
-        }
-        console.log("[SOA布局] 已把旧版登录备份迁移为多账号账号库");
-      }
+    const migrated = migrateLegacyLoginState();
+    if (migrated && writeLoginState(migrated)) {
+      cleanupLegacyLoginData();
+      console.log("[SOA布局] 已将旧版登录备份迁移为单份登录态");
       return migrated;
     }
 
-    return createEmptyLoginVault();
+    return null;
   }
 
-  /* ---------- 登录态清除后的抑制标记 ---------- */
-
-  function readLoginSuppress() {
+  function deleteSavedLoginState() {
     try {
-      const raw = GM_getValue(LOGIN.suppressKey, "");
-      if (!raw) return null;
-
-      const data = typeof raw === "string" ? JSON.parse(raw) : raw;
-      return data && typeof data.fingerprint === "string"
-        ? data
-        : null;
-    } catch {
-      return null;
-    }
-  }
-
-  function writeLoginSuppress(fingerprint) {
-    try {
-      GM_setValue(
-        LOGIN.suppressKey,
-        JSON.stringify({ fingerprint, at: Date.now() })
-      );
+      GM_deleteValue(LOGIN.stateKey);
     } catch (error) {
-      console.warn("[SOA布局] 登录态抑制标记写入失败：", error);
+      console.warn("[SOA布局] 清除登录态失败：", error);
     }
+    cleanupLegacyLoginData();
   }
 
-  function clearLoginSuppress() {
-    try {
-      GM_deleteValue(LOGIN.suppressKey);
-    } catch {
-      // 忽略
-    }
-  }
-
-  /* ---------- 有效期与续期 ---------- */
-
-  function renewAllAccountsInVault(vault, now, options = {}) {
-    let renewed = 0;
-
-    for (const account of vault.accounts) {
-      if (!account || account.invalidAt) continue;
-      if (!Number.isFinite(account.expiresAt) || account.expiresAt <= now) {
-        continue;
-      }
-      if (
-        !options.force &&
-        Number.isFinite(account.renewedAt) &&
-        now - account.renewedAt < RENEW_MIN_INTERVAL_MS
-      ) {
-        continue;
-      }
-
-      account.renewedAt = now;
-      account.expiresAt = now + LOGIN.ttlMs;
-      renewed++;
-    }
-
-    return renewed;
-  }
-
-  async function refreshCurrentCookieExpiry(cookies, expiresAt) {
-    const target = Math.floor(expiresAt / 1000);
-    if (!Number.isFinite(target) || target <= 0) return;
-
-    for (const cookie of cookies) {
-      const existing = Number(cookie.expirationDate);
-
-      // 浏览器里的 cookie 已是持久的且到期时间足够接近，不必重复写。
-      if (
-        Number.isFinite(existing) &&
-        existing > 0 &&
-        existing >= target - 6 * 60 * 60
-      ) {
-        continue;
-      }
-
-      try {
-        await gmCookieSet(buildCookieWriteDetails(cookie, target));
-      } catch (error) {
-        console.warn(
-          `[SOA布局] 刷新登录 cookie 有效期失败（${cookie.name}）：`,
-          error
-        );
-      }
-    }
-  }
-
-  /* ---------- 启动恢复 ---------- */
-
-  async function restoreLoginCookiesIfNeeded() {
-    // 登录页不自动恢复，避免抢在手动登录 / 二次验证流程前面。
-    if (isLoginRoute()) {
-      return { restored: 0, reloading: false };
-    }
-
-    const cookies = await listLoginCookies();
-    const currentAuth = cookies.filter(
-      cookie => isLoginAuthCookie(cookie) && cookie.value
-    );
-
-    if (currentAuth.length) {
-      return { restored: 0, reloading: false };
-    }
-
-    const vault = readLoginVault();
-    if (!vault.lastActiveId) {
-      return { restored: 0, reloading: false };
-    }
-
-    const account = vault.accounts.find(
-      item => item.id === vault.lastActiveId
-    );
-    if (!account) return { restored: 0, reloading: false };
-    if (account.invalidAt) return { restored: 0, reloading: false };
-
-    const now = Date.now();
-    if (
-      !Number.isFinite(account.expiresAt) ||
-      account.expiresAt <= now
-    ) {
-      return { restored: 0, reloading: false };
-    }
-
-    if (
-      account.lastRestoreAttemptAt &&
-      now - account.lastRestoreAttemptAt < LOGIN.retryGuardMs
-    ) {
-      // 刚恢复过但 cookie 仍不在：避免刷新循环。
-      return { restored: 0, reloading: false };
-    }
-
-    const restoreList = account.cookies.filter(
-      cookie =>
-        isLoginAuthCookie(cookie) &&
-        typeof cookie.value === "string" &&
-        cookie.value !== ""
-    );
-
-    if (
-      !restoreList.some(
-        cookie =>
-          cookie.name === LOGIN.coreCookieName && cookie.value
-      )
-    ) {
-      return { restored: 0, reloading: false };
-    }
-
-    const expirationDate = Math.floor(account.expiresAt / 1000);
-    let restored = 0;
-
-    for (const cookie of restoreList) {
-      try {
-        await gmCookieSet(
-          buildCookieWriteDetails(cookie, expirationDate)
-        );
-        restored++;
-      } catch (error) {
-        console.warn(
-          `[SOA布局] 恢复登录 cookie 失败（${cookie.name}）：`,
-          error
-        );
-      }
-    }
-
-    if (!restored) return { restored: 0, reloading: false };
-
-    account.lastRestoreAttemptAt = now;
-    account.renewedAt = now;
-    account.expiresAt = now + LOGIN.ttlMs;
-    renewAllAccountsInVault(vault, now, { force: false });
-    writeLoginVault(vault);
-
-    console.log(
-      `[SOA布局] 已恢复 ${restored} 个登录 cookie，刷新页面以携带登录态`
-    );
-
-    setTimeout(() => {
-      try {
-        location.reload();
-      } catch {
-        // 忽略
-      }
-    }, 80);
-
-    return { restored, reloading: true };
-  }
-
-  /* ---------- 同步 / 自动续期 ---------- */
-
-  async function syncLoginBackup(options = {}) {
-    if (loginPersistUnavailable || loginSyncing) return;
-    if (loginSwitching && !options.internal) return;
-
-    if (isLoginRoute()) {
-      updateLoginStatusUi();
-      return;
-    }
-
-    loginSyncing = true;
-
-    try {
-      const cookies = await listLoginCookies();
-      const authCookies = cookies.filter(
-        cookie => isLoginAuthCookie(cookie) && cookie.value
-      );
-
-      if (!authCookies.length) {
-        updateLoginStatusUi();
-        return;
-      }
-
-      const hasCoreCookie = authCookies.some(
-        cookie =>
-          cookie.name === LOGIN.coreCookieName && cookie.value
-      );
-      const hasVisibleUserCookie = authCookies.some(
-        cookie =>
-          cookie.name === "userId_prod" ||
-          cookie.name === "userId_dr"
-      );
-
-      // 篡改猴默认「允许脚本访问 Cookie」= 除了 HttpOnly，
-      // 此时 GM_cookie.list 看不到 gToken_prod，只看到 userId_*。
-      // 不要把残缺备份当成功保存，并提示用户去改设置。
-      if (!hasCoreCookie && hasVisibleUserCookie) {
-        loginCookieAccessBlocked = true;
-
-        if (!loginCookieAccessWarned) {
-          console.warn(
-            "[SOA布局] 无法读取 HttpOnly 登录凭证 gToken_prod。请到篡改猴设置 →「允许脚本访问 Cookie」选择「所有 / All」（默认是「除了 HttpOnly」），然后刷新页面。"
-          );
-          loginCookieAccessWarned = true;
-        }
-
-        updateLoginStatusUi();
-        return;
-      }
-
-      if (!hasCoreCookie) {
-        updateLoginStatusUi();
-        return;
-      }
-
-      if (loginCookieAccessBlocked) {
-        loginCookieAccessBlocked = false;
-        loginCookieAccessWarned = false;
-      }
-
-      const fingerprint = loginFingerprintHash(authCookies);
-      const suppress = readLoginSuppress();
-
-      if (
-        pendingLoginCandidate &&
-        pendingLoginCandidate.fingerprint !== fingerprint
-      ) {
-        pendingLoginCandidate = null;
-        hideLoginSavePrompt();
-      }
-
-      if (suppress && suppress.fingerprint === fingerprint) {
-        // 用户手动清除 / 选择不保存这个账号：当前这批 cookie 不再重新保存。
-        updateLoginStatusUi();
-        return;
-      }
-
-      if (suppress) {
-        // cookie 已更换（重新登录），恢复自动保存。
-        clearLoginSuppress();
-      }
-
-      const identity = readIdentityFromCookies(authCookies);
-      if (!identity.id) {
-        updateLoginStatusUi();
-        return;
-      }
-
-      const now = Date.now();
-      const vault = readLoginVault();
-      let account =
-        vault.accounts.find(item => item.id === identity.id) ||
-        vault.accounts.find(
-          item => item.fingerprint === fingerprint
-        ) ||
-        null;
-      let isNewLogin = false;
-
-      if (!account) {
-        // 新登录的账号默认不自动占用保存名额：提示用户确认是否保存。
-        renewAllAccountsInVault(vault, now, {
-          force: Boolean(options.renewAll)
-        });
-
-        if (vault.lastActiveId) {
-          vault.lastActiveId = "";
-        }
-
-        writeLoginVault(vault);
-
-        sessionSawAuth = true;
-        lastVisibleUserId = identity.userId || getVisibleUserId();
-        markTabAuthenticated();
-
-        const domIdentity = readDomAccountIdentity();
-
-        pendingLoginCandidate = {
-          id: identity.id,
-          userId: identity.userId,
-          fingerprint,
-          cookies: snapshotLoginCookies(authCookies),
-          label: domIdentity?.name || "",
-          maskedAccount: domIdentity?.account
-            ? maskAccountText(domIdentity.account)
-            : "",
-          detectedAt: now
-        };
-
-        showLoginSavePrompt(pendingLoginCandidate);
-        updateLoginStatusUi();
-        return;
-      }
-
-      if (account) {
-        if (account.fingerprint !== fingerprint) {
-          isNewLogin = true;
-          account.fingerprint = fingerprint;
-          account.loginAt = now;
-          account.invalidAt = 0;
-          console.log(
-            "[SOA布局] 检测到重新登录，已更新账号并自动续期"
-          );
-        } else if (account.invalidAt) {
-          // 之前被判定失效，现在页面又能正常访问：恢复有效并重新计时。
-          account.invalidAt = 0;
-          account.loginAt = now;
-        }
-
-        if (account.expiresAt <= now) {
-          account.expiresAt = now + LOGIN.ttlMs;
-          if (!account.loginAt) account.loginAt = now;
-        }
-
-        account.userId = identity.userId || account.userId;
-        account.cookies = snapshotLoginCookies(authCookies);
-      }
-
-      account.lastSeenAt = now;
-      account.renewedAt = now;
-      account.expiresAt = now + LOGIN.ttlMs;
-
-      // 页面顶部账号区可读时，自动补全显示名与脱敏账号。
-      const domIdentity = readDomAccountIdentity();
-      if (
-        domIdentity &&
-        (!account.labelFromDom || !account.label)
-      ) {
-        if (domIdentity.name) account.label = domIdentity.name;
-        if (domIdentity.account) {
-          account.maskedAccount = maskAccountText(
-            domIdentity.account
-          );
-        }
-        account.labelFromDom = Boolean(
-          domIdentity.name || domIdentity.account
-        );
-      }
-
-      if (vault.lastActiveId !== account.id) {
-        vault.lastActiveId = account.id;
-      }
-
-      // 所有已保存且仍有效的账号一起滚动续期（本地保存有效期 30 天）。
-      renewAllAccountsInVault(vault, now, {
-        force: Boolean(options.renewAll)
-      });
-
-      writeLoginVault(vault);
-
-      // 让浏览器里的当前账号 cookie 也保持持久 + 滚动到期；
-      // 否则即使账号库续期，cookie 自身仍会在 30 天后从浏览器过期。
-      await refreshCurrentCookieExpiry(
-        authCookies,
-        account.expiresAt
-      );
-
-      sessionSawAuth = true;
-      lastVisibleUserId = identity.userId || getVisibleUserId();
-      markTabAuthenticated();
-
-      if (isNewLogin) {
-        console.log(
-          `[SOA布局] 登录态已保存（${account.remark || account.label || account.id}，有效 ${Math.round(
-            LOGIN.ttlMs / 86400000
-          )} 天，访问时自动续期）`
-        );
-      }
-
-      updateLoginStatusUi();
-    } catch (error) {
-      console.warn("[SOA布局] 登录态同步失败：", error);
-      if (/not supported|permission|denied|access/i.test(String(error))) {
-        loginCookieAccessBlocked = true;
-        updateLoginStatusUi();
-      }
-    } finally {
-      loginSyncing = false;
-    }
-  }
-
-  /* ---------- 站点退出 / 失效检测 ---------- */
+  /* ---------- Cookie 持久化 / 保存 / 恢复 ---------- */
 
   function markTabAuthenticated() {
     try {
@@ -1132,44 +576,49 @@
     }
   }
 
-  function handleSiteLogoutDetected() {
-    clearTabAuthenticated();
-    sessionSawAuth = false;
-    lastVisibleUserId = "";
-
-    if (pendingLoginCandidate) {
-      pendingLoginCandidate = null;
-      hideLoginSavePrompt();
+  function wasRestoreAttempted() {
+    try {
+      return sessionStorage.getItem(LOGIN.restoreGuardKey) === "1";
+    } catch {
+      return false;
     }
-
-    const vault = readLoginVault();
-    if (!vault.lastActiveId) return;
-
-    // 站点主动清 cookie 视为退出登录：保留账号库与快照，
-    // 只取消“下次启动自动恢复”，避免退出后又被脚本自动登回去。
-    vault.lastActiveId = "";
-    writeLoginVault(vault);
-    console.log(
-      "[SOA布局] 检测到站点退出登录：已保留保存的账号，不再自动恢复当前会话"
-    );
-    updateLoginStatusUi();
   }
 
-  async function markCurrentAccountInvalidIfNeeded() {
-    if (
-      loginPersistUnavailable ||
-      loginCookieAccessBlocked ||
-      loginSwitching
-    ) {
-      return;
+  function markRestoreAttempted() {
+    try {
+      sessionStorage.setItem(LOGIN.restoreGuardKey, "1");
+    } catch {
+      // 忽略
     }
+  }
 
-    const now = Date.now();
-    if (now - loginRouteProbeAt < LOGIN.loginRouteProbeMs) return;
-    if (loginRouteProbeBusy) return;
+  async function persistAuthCookies(cookies) {
+    // 仅把 Session Cookie 变成持久 Cookie，避免关闭浏览器就被清掉；
+    // 不是滚动续期：已有足够剩余时间的持久 Cookie 直接跳过。
+    const minExisting = Math.floor(
+      (Date.now() + 7 * 24 * 60 * 60 * 1000) / 1000
+    );
+    const target = Math.floor(
+      (Date.now() + LOGIN.cookieKeepMs) / 1000
+    );
 
-    loginRouteProbeAt = now;
-    loginRouteProbeBusy = true;
+    for (const cookie of cookies) {
+      const existing = Number(cookie.expirationDate);
+      if (Number.isFinite(existing) && existing > minExisting) continue;
+      try {
+        await gmCookieSet(buildCookieWriteDetails(cookie, target));
+      } catch (error) {
+        console.warn(
+          `[SOA布局] 持久化登录 cookie 失败（${cookie.name}）：`,
+          error
+        );
+      }
+    }
+  }
+
+  async function syncLoginState(options = {}) {
+    if (loginPersistUnavailable || loginSyncing) return;
+    loginSyncing = true;
 
     try {
       const cookies = await listLoginCookies();
@@ -1177,119 +626,188 @@
         cookie => isLoginAuthCookie(cookie) && cookie.value
       );
 
-      // 登录页没有任何残留登录 cookie：正常未登录状态。
-      if (!authCookies.length) return;
-      if (
-        !authCookies.some(
-          cookie =>
-            cookie.name === LOGIN.coreCookieName && cookie.value
-        )
-      ) {
+      if (!hasAuthCore(authCookies) && hasAuthUser(authCookies)) {
+        // 篡改猴默认「允许脚本访问 Cookie」过滤 HttpOnly，
+        // 此时看不到 gToken_prod，不能把残缺 Cookie 当登录态保存。
+        loginCookieAccessBlocked = true;
+        if (!loginCookieAccessWarned) {
+          console.warn(
+            "[SOA布局] 无法读取 HttpOnly 登录凭证 gToken_prod。请到篡改猴设置 →「允许脚本访问 Cookie」选择「所有 / All」，然后刷新页面。"
+          );
+          loginCookieAccessWarned = true;
+        }
+        refreshAccountUi();
         return;
       }
 
-      const fingerprint = loginFingerprintHash(authCookies);
-      const identity = readIdentityFromCookies(authCookies);
-      const vault = readLoginVault();
-
-      const account =
-        vault.accounts.find(item => item.id === identity.id) ||
-        vault.accounts.find(
-          item => item.fingerprint === fingerprint
-        );
-
-      if (!account) return;
-
-      if (!account.invalidAt) {
-        account.invalidAt = now;
-        writeLoginVault(vault);
-        console.log(
-          `[SOA布局] 检测到账号登录态已失效：${account.remark || account.label || account.id}`
-        );
+      if (!hasAuthCore(authCookies)) {
+        refreshAccountUi();
+        return;
       }
 
-      updateLoginStatusUi();
+      loginCookieAccessBlocked = false;
+
+      const snapshot = serializeAuthCookies(authCookies);
+      if (!hasAuthCore(snapshot)) return;
+
+      const snapshotFingerprint = cookieFingerprint(snapshot);
+      if (
+        suppressedLoginFingerprint &&
+        snapshotFingerprint === suppressedLoginFingerprint
+      ) {
+        // 用户刚点了「清除已保存」：当前这份登录态不再自动写回，
+        // 直到重新登录（Cookie 变化）后再保存。
+        sessionSawAuth = true;
+        lastVisibleUserId = getVisibleUserId();
+        markTabAuthenticated();
+        refreshAccountUi();
+        return;
+      }
+      if (suppressedLoginFingerprint) suppressedLoginFingerprint = "";
+
+      const existing = readLoginState();
+      const label = readDomAccountName();
+      const nextLabel = label || existing?.label || "";
+      const changed =
+        !existing ||
+        cookieFingerprint(existing.cookies) !== snapshotFingerprint ||
+        (nextLabel && existing.label !== nextLabel);
+
+      if (changed || options.force) {
+        writeLoginState({
+          version: 1,
+          userId: readAuthUserId(snapshot),
+          label: nextLabel,
+          cookies: snapshot,
+          savedAt: Date.now()
+        });
+        if (changed) {
+          console.log(
+            "[SOA布局] 已保存当前登录态（关闭浏览器后重新打开会自动恢复）"
+          );
+        }
+      }
+
+      await persistAuthCookies(authCookies);
+
+      sessionSawAuth = true;
+      lastVisibleUserId = getVisibleUserId();
+      markTabAuthenticated();
+      refreshAccountUi();
     } catch (error) {
-      console.warn("[SOA布局] 检查登录失效状态失败：", error);
+      console.warn("[SOA布局] 保存登录态失败：", error);
+      if (/not supported|permission|denied|access/i.test(String(error))) {
+        loginCookieAccessBlocked = true;
+      }
+      refreshAccountUi();
     } finally {
-      loginRouteProbeBusy = false;
+      loginSyncing = false;
     }
   }
 
-  function captureAccountLabelFromDom() {
-    if (loginPersistUnavailable || isLoginRoute()) return;
+  async function restoreLoginState(options = {}) {
+    const manual = Boolean(options.manual);
 
-    const domIdentity = readDomAccountIdentity();
-    if (
-      !domIdentity ||
-      (!domIdentity.name && !domIdentity.account)
-    ) {
-      return;
+    if (loginPersistUnavailable) {
+      return { restored: 0, reloading: false, reason: "unavailable" };
     }
 
-    const masked = domIdentity.account
-      ? maskAccountText(domIdentity.account)
-      : "";
-    let uiChanged = false;
-
-    if (pendingLoginCandidate) {
-      let candidateChanged = false;
-
-      if (
-        domIdentity.name &&
-        pendingLoginCandidate.label !== domIdentity.name
-      ) {
-        pendingLoginCandidate.label = domIdentity.name;
-        candidateChanged = true;
-      }
-
-      if (
-        masked &&
-        pendingLoginCandidate.maskedAccount !== masked
-      ) {
-        pendingLoginCandidate.maskedAccount = masked;
-        candidateChanged = true;
-      }
-
-      if (candidateChanged) {
-        showLoginSavePrompt(pendingLoginCandidate);
-        uiChanged = true;
-      }
+    // 登录页不自动恢复，避免抢在手动登录 / 验证码流程前面；
+    // 但用户从登录页菜单主动点「恢复登录」允许执行。
+    if (!manual && isLoginRoute()) {
+      return { restored: 0, reloading: false, reason: "login-route" };
     }
 
-    const visibleUserId = getVisibleUserId();
-    const vault = readLoginVault();
+    if (!manual) {
+      if (wasRestoreAttempted()) {
+        return { restored: 0, reloading: false, reason: "attempted" };
+      }
+      markRestoreAttempted();
+    }
 
-    const account =
-      (visibleUserId &&
-        vault.accounts.find(
-          item => item.userId === visibleUserId
-        )) ||
-      vault.accounts.find(
-        item => item.id === vault.lastActiveId
-      ) ||
-      null;
+    const state = readLoginState();
+    if (!state || !state.cookies.length) {
+      return { restored: 0, reloading: false, reason: "empty" };
+    }
 
-    if (account) {
-      const nextLabel = domIdentity.name || account.label;
-      const nextMasked = masked || account.maskedAccount;
+    let cookies = [];
+    try {
+      cookies = await listLoginCookies();
+    } catch (error) {
+      console.warn("[SOA布局] 读取当前 Cookie 失败：", error);
+      if (/not supported|permission|denied|access/i.test(String(error))) {
+        loginCookieAccessBlocked = true;
+      }
+      return { restored: 0, reloading: false, reason: "error" };
+    }
 
-      if (
-        !account.labelFromDom ||
-        account.label !== nextLabel ||
-        account.maskedAccount !== nextMasked
-      ) {
-        account.label = nextLabel;
-        account.maskedAccount = nextMasked;
-        account.labelFromDom = true;
-        writeLoginVault(vault);
-        uiChanged = true;
+    const currentAuth = cookies.filter(
+      cookie => isLoginAuthCookie(cookie) && cookie.value
+    );
+
+    if (!manual && hasAuthCore(currentAuth) && hasAuthUser(currentAuth)) {
+      // 浏览器里还保留着完整登录 Cookie（可能是持久 Cookie 未丢）。
+      await persistAuthCookies(currentAuth);
+      sessionSawAuth = true;
+      markTabAuthenticated();
+      return { restored: 0, reloading: false, reason: "already" };
+    }
+
+    const target = Math.floor(
+      (Date.now() + LOGIN.cookieKeepMs) / 1000
+    );
+    let restored = 0;
+
+    for (const cookie of state.cookies) {
+      if (!isLoginAuthCookie(cookie) || !cookie.value) continue;
+      try {
+        await gmCookieSet(buildCookieWriteDetails(cookie, target));
+        restored++;
+      } catch (error) {
+        console.warn(
+          `[SOA布局] 恢复登录 cookie 失败（${cookie.name}）：`,
+          error
+        );
       }
     }
 
-    if (uiChanged) {
-      updateLoginStatusUi();
+    if (!restored) {
+      return { restored: 0, reloading: false, reason: "failed" };
     }
+
+    console.log(
+      `[SOA布局] 已恢复 ${restored} 个登录 Cookie，刷新页面以携带登录态`
+    );
+
+    setTimeout(() => {
+      try {
+        if (manual && isLoginRoute()) {
+          location.assign("/portal");
+        } else {
+          location.reload();
+        }
+      } catch {
+        // 忽略
+      }
+    }, 80);
+
+    return { restored, reloading: true, reason: "restored" };
+  }
+
+  /* ---------- 退出检测 ---------- */
+
+  function handleSiteLogoutDetected() {
+    clearTabAuthenticated();
+    sessionSawAuth = false;
+    lastVisibleUserId = "";
+    suppressedLoginFingerprint = "";
+
+    const hadSaved = Boolean(readLoginState());
+    if (hadSaved) {
+      deleteSavedLoginState();
+      console.log("[SOA布局] 检测到退出登录：已清除保存的登录态");
+    }
+    refreshAccountUi();
   }
 
   function checkLoginSessionState() {
@@ -1300,16 +818,12 @@
     const visibleUserId = getVisibleUserId();
 
     if (onLoginRoute) {
-      const hadAuth = sessionSawAuth || wasTabAuthenticated();
-
-      if (visibleUserId) {
-        sessionSawAuth = true;
-        markTabAuthenticated();
-        markCurrentAccountInvalidIfNeeded();
-      } else if (hadAuth) {
+      if (
+        !visibleUserId &&
+        (sessionSawAuth || wasTabAuthenticated())
+      ) {
         handleSiteLogoutDetected();
       }
-
       lastVisibleUserId = "";
       return;
     }
@@ -1318,15 +832,9 @@
       sessionSawAuth = true;
       markTabAuthenticated();
 
-      if (document.querySelector(".layout-nav")) {
-        captureAccountLabelFromDom();
-      }
-
       if (lastVisibleUserId !== visibleUserId) {
-        // 登录成功后页面（SPA）可能不刷新：看到 userId cookie
-        // 出现 / 变化就尽快保存新账号。
         lastVisibleUserId = visibleUserId;
-        syncLoginBackup({ force: true });
+        syncLoginState({ force: true });
       }
       return;
     }
@@ -1336,838 +844,7 @@
     }
   }
 
-  /* ---------- 新账号保存确认提示 ---------- */
-
-  function ensureLoginSavePromptEl() {
-    let el = document.getElementById(IDS.loginPrompt);
-    if (el) return el;
-    if (!document.body) return null;
-
-    if (!document.getElementById(IDS.style)) {
-      if (!document.head) return null;
-      try {
-        createStyle();
-      } catch {
-        return null;
-      }
-    }
-
-    el = document.createElement("div");
-    el.id = IDS.loginPrompt;
-    el.className = "__soa_login_prompt";
-    el.setAttribute("role", "dialog");
-    el.setAttribute("aria-label", "是否保存新账号登录状态");
-    el.style.display = "none";
-    el.innerHTML = `
-      <div class="__soa_prompt_head">
-        <span class="__soa_prompt_title">保存登录状态？</span>
-        <span class="__soa_prompt_tag">新账号</span>
-      </div>
-      <div class="__soa_prompt_text"></div>
-      <div class="__soa_prompt_actions">
-        <button class="__soa_prompt_btn" type="button" data-login-prompt="dismiss">不保存</button>
-        <button class="__soa_prompt_btn is_primary" type="button" data-login-prompt="save">保存</button>
-      </div>
-    `;
-
-    el.addEventListener("click", event => {
-      const button = event.target?.closest?.("[data-login-prompt]");
-      if (!button) return;
-
-      if (button.dataset.loginPrompt === "save") {
-        confirmPendingLogin();
-      } else if (button.dataset.loginPrompt === "dismiss") {
-        dismissPendingLogin();
-      }
-    });
-
-    document.body.appendChild(el);
-    return el;
-  }
-
-  function showLoginSavePrompt(candidate) {
-    if (!candidate) return;
-
-    const el = ensureLoginSavePromptEl();
-    if (!el) {
-      clearTimeout(showLoginSavePrompt._retryTimer);
-      showLoginSavePrompt._retryTimer = setTimeout(() => {
-        if (
-          pendingLoginCandidate &&
-          pendingLoginCandidate.fingerprint === candidate.fingerprint
-        ) {
-          showLoginSavePrompt(pendingLoginCandidate);
-        }
-      }, 300);
-      return;
-    }
-
-    const name =
-      candidate.label ||
-      candidate.maskedAccount ||
-      `账号尾号 ${String(candidate.userId || "").slice(-4)}`;
-    const extra =
-      candidate.label &&
-      candidate.maskedAccount &&
-      candidate.maskedAccount !== candidate.label
-        ? `（${candidate.maskedAccount}）`
-        : "";
-
-    const textEl = el.querySelector(".__soa_prompt_text");
-    if (textEl) {
-      textEl.textContent = `检测到新登录账号：${name}${extra}。是否保存它的登录状态？保存后可在「账号」菜单一键切换并修改备注。`;
-    }
-
-    if (
-      el.dataset.fingerprint === candidate.fingerprint &&
-      el.style.display === "block"
-    ) {
-      return;
-    }
-
-    el.dataset.fingerprint = candidate.fingerprint;
-    el.style.display = "block";
-
-    if (
-      !prefersReducedMotion() &&
-      typeof el.animate === "function"
-    ) {
-      el.getAnimations().forEach(animation => animation.cancel());
-      el.animate(
-        [
-          { opacity: 0, transform: "translateY(8px) scale(.96)" },
-          { opacity: 1, transform: "translateY(0) scale(1)" }
-        ],
-        {
-          duration: 240,
-          easing: "cubic-bezier(.2, .9, .25, 1)"
-        }
-      );
-    }
-  }
-
-  function hideLoginSavePrompt() {
-    const el = document.getElementById(IDS.loginPrompt);
-    if (!el) return;
-    el.style.display = "none";
-    delete el.dataset.fingerprint;
-  }
-
-  async function confirmPendingLogin() {
-    const candidate = pendingLoginCandidate;
-    if (!candidate) {
-      hideLoginSavePrompt();
-      return;
-    }
-
-    try {
-      const cookies = await listLoginCookies();
-      const authCookies = cookies.filter(
-        cookie => isLoginAuthCookie(cookie) && cookie.value
-      );
-
-      if (
-        !authCookies.some(
-          cookie =>
-            cookie.name === LOGIN.coreCookieName && cookie.value
-        )
-      ) {
-        pendingLoginCandidate = null;
-        hideLoginSavePrompt();
-        updateLoginStatusUi();
-        return;
-      }
-
-      const fingerprint = loginFingerprintHash(authCookies);
-
-      if (fingerprint !== candidate.fingerprint) {
-        // 提示期间登录账号已变化：丢弃旧候选，重新同步触发新的提示。
-        pendingLoginCandidate = null;
-        hideLoginSavePrompt();
-        syncLoginBackup({ force: true });
-        return;
-      }
-
-      const now = Date.now();
-      const vault = readLoginVault();
-      let account =
-        vault.accounts.find(item => item.id === candidate.id) ||
-        vault.accounts.find(
-          item => item.fingerprint === fingerprint
-        ) ||
-        null;
-
-      if (!account) {
-        if (vault.accounts.length >= LOGIN.maxAccounts) {
-          pendingLoginCandidate = null;
-          hideLoginSavePrompt();
-          showStatus(
-            `最多保存 ${LOGIN.maxAccounts} 个账号，请先删除不用的账号`
-          );
-          return;
-        }
-
-        const domIdentity = readDomAccountIdentity();
-
-        account = sanitizeLoginAccount({
-          id: candidate.id,
-          userId: candidate.userId,
-          fingerprint,
-          label: domIdentity?.name || candidate.label || "",
-          maskedAccount: domIdentity?.account
-            ? maskAccountText(domIdentity.account)
-            : candidate.maskedAccount || "",
-          remark: "",
-          cookies: authCookies,
-          loginAt: candidate.detectedAt || now,
-          lastSeenAt: now,
-          renewedAt: now,
-          expiresAt: now + LOGIN.ttlMs,
-          invalidAt: 0,
-          lastRestoreAttemptAt: 0,
-          labelFromDom: Boolean(
-            domIdentity?.name || domIdentity?.account
-          )
-        });
-
-        if (!account) {
-          pendingLoginCandidate = null;
-          hideLoginSavePrompt();
-          return;
-        }
-
-        vault.accounts.push(account);
-      } else {
-        account.cookies = snapshotLoginCookies(authCookies);
-        account.lastSeenAt = now;
-        account.renewedAt = now;
-        account.expiresAt = now + LOGIN.ttlMs;
-        account.invalidAt = 0;
-      }
-
-      vault.lastActiveId = account.id;
-      renewAllAccountsInVault(vault, now, { force: false });
-      writeLoginVault(vault);
-      clearLoginSuppress();
-
-      pendingLoginCandidate = null;
-      hideLoginSavePrompt();
-
-      sessionSawAuth = true;
-      lastVisibleUserId = account.userId || getVisibleUserId();
-      markTabAuthenticated();
-      updateLoginStatusUi();
-
-      await refreshCurrentCookieExpiry(
-        authCookies,
-        now + LOGIN.ttlMs
-      );
-
-      console.log(
-        `[SOA布局] 用户确认保存新账号登录态：${account.remark || account.label || account.id}`
-      );
-      showStatus("已保存该账号登录态，后续访问自动续期");
-    } catch (error) {
-      console.warn("[SOA布局] 保存新账号登录态失败：", error);
-      pendingLoginCandidate = null;
-      hideLoginSavePrompt();
-      updateLoginStatusUi();
-    }
-  }
-
-  function dismissPendingLogin() {
-    const candidate = pendingLoginCandidate;
-    if (candidate?.fingerprint) {
-      writeLoginSuppress(candidate.fingerprint);
-    }
-
-    pendingLoginCandidate = null;
-    hideLoginSavePrompt();
-    updateLoginStatusUi();
-    showStatus("已选择不保存当前账号的登录状态");
-    console.log("[SOA布局] 用户选择不保存新登录账号");
-  }
-
-  /* ---------- 切换 / 删除 / 备注 ---------- */
-
-  async function switchToSavedAccount(accountId) {
-    if (loginPersistUnavailable) {
-      return { ok: false, message: "登录态保持未启用" };
-    }
-
-    if (loginCookieAccessBlocked) {
-      return {
-        ok: false,
-        message: "需先在篡改猴允许访问 Cookie（含 HttpOnly）"
-      };
-    }
-
-    if (loginSwitching) {
-      return { ok: false, message: "正在切换账号，请稍候" };
-    }
-
-    loginSwitching = true;
-
-    try {
-      // 先把当前账号的最新登录态存好，再覆盖 cookie。
-      try {
-        await syncLoginBackup({ force: true, internal: true });
-      } catch {
-        // 忽略
-      }
-
-      const vault = readLoginVault();
-      const target = vault.accounts.find(
-        account => account.id === accountId
-      );
-
-      if (!target) {
-        return { ok: false, message: "该账号已不存在" };
-      }
-
-      const targetAuth = target.cookies.filter(
-        cookie =>
-          isLoginAuthCookie(cookie) &&
-          typeof cookie.value === "string" &&
-          cookie.value !== ""
-      );
-
-      if (
-        !targetAuth.some(
-          cookie =>
-            cookie.name === LOGIN.coreCookieName && cookie.value
-        )
-      ) {
-        return {
-          ok: false,
-          message: "该账号缺少登录凭证，无法切换"
-        };
-      }
-
-      const now = Date.now();
-      const expiresAt = now + LOGIN.ttlMs;
-      const expirationDate = Math.floor(expiresAt / 1000);
-
-      const currentCookies = await listLoginCookies();
-      const currentAuth = currentCookies.filter(
-        cookie => isLoginAuthCookie(cookie) && cookie.value
-      );
-      const targetNames = new Set(
-        targetAuth.map(cookie => cookie.name)
-      );
-
-      for (const cookie of currentAuth) {
-        if (targetNames.has(cookie.name)) continue;
-        try {
-          await gmCookieDelete({
-            url: LOGIN.listUrl,
-            name: cookie.name,
-            domain: cookie.domain,
-            path: cookie.path || "/"
-          });
-        } catch (error) {
-          console.warn(
-            `[SOA布局] 删除旧账号 cookie 失败（${cookie.name}）：`,
-            error
-          );
-        }
-      }
-
-      let written = 0;
-
-      for (const cookie of targetAuth) {
-        try {
-          await gmCookieSet(
-            buildCookieWriteDetails(cookie, expirationDate)
-          );
-          written++;
-        } catch (error) {
-          console.warn(
-            `[SOA布局] 写入目标账号 cookie 失败（${cookie.name}）：`,
-            error
-          );
-        }
-      }
-
-      if (!written) {
-        return { ok: false, message: "写入登录凭证失败" };
-      }
-
-      target.lastRestoreAttemptAt = now;
-      target.renewedAt = now;
-      target.expiresAt = expiresAt;
-      vault.lastActiveId = target.id;
-      writeLoginVault(vault);
-
-      pendingLoginCandidate = null;
-      hideLoginSavePrompt();
-      lastVisibleUserId = "";
-      sessionSawAuth = false;
-
-      console.log(
-        `[SOA布局] 正在切换到账号：${target.remark || target.label || target.id}`
-      );
-
-      setTimeout(() => {
-        try {
-          if (isLoginRoute()) {
-            location.href = "/portal";
-          } else {
-            location.reload();
-          }
-        } catch {
-          // 忽略
-        }
-      }, 120);
-
-      return { ok: true, switching: true };
-    } catch (error) {
-      console.warn("[SOA布局] 切换账号失败：", error);
-      return { ok: false, message: "切换失败，请稍后重试" };
-    } finally {
-      loginSwitching = false;
-    }
-  }
-
-  async function removeSavedLogin(accountId) {
-    const vault = readLoginVault();
-    const index = vault.accounts.findIndex(
-      account => account.id === accountId
-    );
-
-    if (index < 0) {
-      updateLoginStatusUi();
-      return false;
-    }
-
-    const account = vault.accounts[index];
-    let wasCurrent = false;
-
-    try {
-      const cookies = await listLoginCookies();
-      const authCookies = cookies.filter(
-        cookie => isLoginAuthCookie(cookie) && cookie.value
-      );
-
-      if (authCookies.length) {
-        const fingerprint = loginFingerprintHash(authCookies);
-        wasCurrent = fingerprint === account.fingerprint;
-
-        if (wasCurrent) {
-          // 当前账号被清除：之后不再自动保存这批 cookie，直到重新登录。
-          writeLoginSuppress(fingerprint);
-
-          // 把 cookie 改回“会话级”（不写 expirationDate）：
-          // 当前窗口仍保持登录，关闭浏览器后不再保留。
-          for (const cookie of authCookies) {
-            try {
-              await gmCookieSet(
-                buildCookieWriteDetails(cookie, undefined)
-              );
-            } catch (error) {
-              console.warn(
-                `[SOA布局] 重置登录 cookie 为会话级失败（${cookie.name}）：`,
-                error
-              );
-            }
-          }
-        }
-      }
-    } catch (error) {
-      console.warn("[SOA布局] 清除已保存登录态失败：", error);
-    }
-
-    vault.accounts.splice(index, 1);
-
-    if (vault.lastActiveId === accountId) {
-      vault.lastActiveId = "";
-    }
-
-    writeLoginVault(vault);
-
-    if (editingRemarkAccountId === accountId) {
-      editingRemarkAccountId = "";
-    }
-
-    updateLoginStatusUi();
-    return { removed: true, wasCurrent };
-  }
-
-  async function renewAllSavedLogins() {
-    if (loginPersistUnavailable) return 0;
-
-    try {
-      await syncLoginBackup({ force: true, renewAll: true });
-    } catch {
-      // 忽略
-    }
-
-    const now = Date.now();
-    const vault = readLoginVault();
-    let count = 0;
-
-    for (const account of vault.accounts) {
-      if (account.invalidAt) continue;
-      if (
-        !Number.isFinite(account.expiresAt) ||
-        account.expiresAt <= now
-      ) {
-        continue;
-      }
-
-      account.renewedAt = now;
-      account.expiresAt = now + LOGIN.ttlMs;
-      count++;
-    }
-
-    if (count) {
-      writeLoginVault(vault);
-    }
-
-    updateLoginStatusUi();
-    return count;
-  }
-
-  function beginRemarkEdit(accountId) {
-    editingRemarkAccountId = accountId;
-    updateLoginStatusUi();
-  }
-
-  function saveRemarkFromInput(input) {
-    const accountId =
-      input?.dataset?.remarkInput || editingRemarkAccountId;
-    const remark = String(input?.value || "")
-      .trim()
-      .slice(0, 24);
-
-    if (!accountId) return;
-
-    const vault = readLoginVault();
-    const account = vault.accounts.find(
-      item => item.id === accountId
-    );
-
-    if (!account) {
-      editingRemarkAccountId = "";
-      updateLoginStatusUi();
-      return;
-    }
-
-    editingRemarkAccountId = "";
-
-    if (remark !== (account.remark || "")) {
-      account.remark = remark;
-      writeLoginVault(vault);
-    }
-
-    updateLoginStatusUi();
-
-    if (remark) {
-      notifyAccount(`已保存备注：${remark}`);
-    } else {
-      notifyAccount("已清除该账号备注");
-    }
-  }
-
-  /* ---------- 界面渲染 ---------- */
-
-  function formatFullDateTime(timestamp) {
-    try {
-      const date = new Date(timestamp);
-      const pad = value => String(value).padStart(2, "0");
-      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(
-        date.getDate()
-      )} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(
-        date.getSeconds()
-      )}`;
-    } catch {
-      return "";
-    }
-  }
-
-  function formatDurationCompact(ms) {
-    if (!Number.isFinite(ms) || ms < 0) ms = 0;
-
-    const minute = 60 * 1000;
-    const hour = 60 * minute;
-    const day = 24 * hour;
-
-    if (ms < minute) return "不到1分钟";
-    if (ms < hour) return `${Math.floor(ms / minute)}分钟`;
-
-    if (ms < day) {
-      const hours = Math.floor(ms / hour);
-      const minutes = Math.floor((ms % hour) / minute);
-      return minutes ? `${hours}小时${minutes}分` : `${hours}小时`;
-    }
-
-    const days = Math.floor(ms / day);
-    const hours = Math.floor((ms % day) / hour);
-    return hours ? `${days}天${hours}小时` : `${days}天`;
-  }
-
-  function escapeHtml(value) {
-    return String(value == null ? "" : value)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
-
-  function getAccountTitle(account) {
-    const remark = String(account.remark || "").trim();
-    if (remark) return remark;
-
-    const label = String(account.label || "").trim();
-    if (label) return label;
-
-    const masked = String(account.maskedAccount || "").trim();
-    if (masked) return masked;
-
-    const tail = String(account.userId || "").slice(-4);
-    return tail ? `账号 ${tail}` : "未知账号";
-  }
-
-  function getAccountSubLine(account) {
-    const parts = [];
-    const remark = String(account.remark || "").trim();
-    const label = String(account.label || "").trim();
-    const masked = String(account.maskedAccount || "").trim();
-
-    if (remark && label) parts.push(label);
-    if (masked && masked !== getAccountTitle(account)) parts.push(masked);
-    if (!parts.length && label && getAccountTitle(account) !== label) {
-      parts.push(label);
-    }
-
-    return parts.join(" · ");
-  }
-
-  function describeAccountValidity(account, now) {
-    if (account.invalidAt) {
-      return {
-        text: "登录已失效 · 重新登录后自动续期",
-        state: "invalid"
-      };
-    }
-
-    if (
-      !Number.isFinite(account.expiresAt) ||
-      account.expiresAt <= now
-    ) {
-      return {
-        text: "保存已过期 · 需重新登录",
-        state: "invalid"
-      };
-    }
-
-    const remaining = formatDurationCompact(account.expiresAt - now);
-    const held = account.loginAt
-      ? formatDurationCompact(now - account.loginAt)
-      : "";
-
-    return {
-      text: held
-        ? `有效期剩 ${remaining} · 已保持 ${held}`
-        : `有效期剩 ${remaining}`,
-      state: ""
-    };
-  }
-
-  function describeAccountTooltip(account) {
-    const lines = [];
-
-    if (account.loginAt) {
-      lines.push(`登录时间：${formatFullDateTime(account.loginAt)}`);
-    }
-    if (account.lastSeenAt) {
-      lines.push(
-        `最近确认有效：${formatFullDateTime(account.lastSeenAt)}`
-      );
-    }
-    if (account.expiresAt) {
-      lines.push(
-        `本地保存有效期至：${formatFullDateTime(
-          account.expiresAt
-        )}（30 天滚动续期）`
-      );
-    }
-    if (account.invalidAt) {
-      lines.push(
-        `失效发现：${formatFullDateTime(account.invalidAt)}`
-      );
-    }
-    if (account.label || account.maskedAccount) {
-      lines.push(
-        `页面账号：${[account.label, account.maskedAccount]
-          .filter(Boolean)
-          .join(" · ")}`
-      );
-    }
-
-    return lines.join("\n");
-  }
-
-  function findCurrentAccount(vault) {
-    if (isLoginRoute()) return null;
-
-    const visibleUserId = getVisibleUserId();
-    let account = visibleUserId
-      ? vault.accounts.find(
-          item => item.userId === visibleUserId
-        ) || null
-      : null;
-
-    if (!account && vault.lastActiveId) {
-      account =
-        vault.accounts.find(
-          item => item.id === vault.lastActiveId
-        ) || null;
-    }
-
-    if (!account || account.invalidAt) return null;
-    if (
-      !Number.isFinite(account.expiresAt) ||
-      account.expiresAt <= Date.now()
-    ) {
-      return null;
-    }
-
-    return account;
-  }
-
-  function renderLoginAccountsHtml(vault, current, now) {
-    const onLoginPage = isLoginRoute();
-
-    if (!vault.accounts.length) {
-      return onLoginPage
-        ? `<div class="__soa_account_empty">还没有保存的账号。在门户登录后会询问是否保存，保存后就能在这里一键登录。</div>`
-        : `<div class="__soa_account_empty">登录新账号后会询问是否保存；已保存的账号可在这里切换、续期并修改备注。</div>`;
-    }
-
-    const currentId = current?.id || "";
-
-    return vault.accounts
-      .map(account => {
-        const idAttr = escapeHtml(account.id);
-        const isCurrent = account.id === currentId;
-
-        if (editingRemarkAccountId === account.id) {
-          return `
-            <div class="__soa_account is_editing" data-account-card="${idAttr}">
-              <input
-                class="__soa_remark_input"
-                type="text"
-                maxlength="24"
-                placeholder="输入备注，如：门店账号"
-                value="${escapeHtml(account.remark || "")}"
-                data-remark-input="${idAttr}"
-                aria-label="账号备注"
-              >
-              <div class="__soa_account_actions">
-                <button class="__soa_acct_btn" type="button" data-action="cancel-remark">取消</button>
-                <button class="__soa_acct_btn is_primary" type="button" data-action="save-remark" data-account-id="${idAttr}">保存</button>
-              </div>
-            </div>
-          `;
-        }
-
-        const validity = describeAccountValidity(account, now);
-        const title = escapeHtml(getAccountTitle(account));
-        const sub = escapeHtml(getAccountSubLine(account));
-        const tooltip = escapeHtml(describeAccountTooltip(account));
-        const isExpired =
-          !account.invalidAt &&
-          (!Number.isFinite(account.expiresAt) ||
-            account.expiresAt <= now);
-        const stateClass = account.invalidAt || isExpired
-          ? " is_invalid"
-          : isCurrent
-            ? " is_current"
-            : "";
-        const actions = [];
-
-        if (!isCurrent) {
-          const needsRelogin = Boolean(account.invalidAt) || isExpired;
-          const primaryLabel = needsRelogin
-            ? "重登"
-            : onLoginPage
-              ? "登录"
-              : "切换";
-          const primaryTitle = onLoginPage
-            ? "使用该账号已保存的登录态直接进入门户"
-            : "切换到该账号并刷新页面";
-          actions.push(
-            `<button class="__soa_acct_btn is_primary" type="button" data-action="switch-account" data-account-id="${idAttr}" title="${primaryTitle}">${primaryLabel}</button>`
-          );
-        }
-
-        actions.push(
-          `<button class="__soa_acct_btn" type="button" data-action="edit-remark" data-account-id="${idAttr}" title="修改该账号的备注">备注</button>`
-        );
-        actions.push(
-          `<button class="__soa_acct_btn is_danger" type="button" data-action="${
-            isCurrent ? "clear-login" : "remove-account"
-          }" data-account-id="${idAttr}" title="${
-            isCurrent
-              ? "清除该账号已保存的登录态，下次启动需重新登录"
-              : "删除该账号的保存记录"
-          }">${isCurrent ? "清除" : "删除"}</button>`
-        );
-
-        return `
-          <div class="__soa_account${stateClass}" data-account-card="${idAttr}" title="${tooltip}">
-            <div class="__soa_account_top">
-              <span class="__soa_account_name">${title}</span>
-              ${isCurrent ? `<span class="__soa_account_badge">当前</span>` : ""}
-            </div>
-            ${sub ? `<div class="__soa_account_sub">${sub}</div>` : ""}
-            <div class="__soa_account_meta${validity.state === "invalid" ? " is_invalid" : ""}">${escapeHtml(
-              validity.text
-            )}</div>
-            <div class="__soa_account_actions">${actions.join("")}</div>
-          </div>
-        `;
-      })
-      .join("");
-  }
-
-  function bindRemarkInputEvents(container) {
-    const input = container.querySelector(".__soa_remark_input");
-    if (!input) return;
-
-    input.addEventListener("keydown", event => {
-      if (event.isComposing) return;
-
-      if (event.key === "Enter") {
-        event.preventDefault();
-        event.stopPropagation();
-        saveRemarkFromInput(input);
-      } else if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        editingRemarkAccountId = "";
-        updateLoginStatusUi();
-      }
-    });
-
-    const focusInput = () => {
-      try {
-        input.focus();
-        input.select();
-      } catch {
-        // 忽略
-      }
-    };
-
-    // 立即聚焦一次，避免后台标签页 rAF 被节流时输入框迟迟不聚焦；
-    // rAF 再兜底一次，确保布局完成后仍保持选中文本。
-    focusInput();
-    requestAnimationFrame(focusInput);
-  }
-
-  /* ---------- 账号入口与下拉菜单（门户顶栏 / 登录页） ---------- */
+  /* ---------- 账号入口与简化菜单（门户顶栏 / 登录框右侧） ---------- */
 
   const ACCOUNT_ICON_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
 
@@ -2176,6 +853,11 @@
   let accountMenuCloseTimer = null;
   let accountUiListenersBound = false;
   let accountRepositionRaf = 0;
+  let accountEnsureTimer = null;
+
+  function isAccountBlocked() {
+    return loginCookieAccessBlocked || loginPersistUnavailable;
+  }
 
   function getLoginAccountInput() {
     try {
@@ -2220,7 +902,7 @@
     entry.setAttribute("aria-haspopup", "dialog");
     entry.setAttribute("aria-expanded", "false");
     entry.setAttribute("aria-controls", IDS.accountMenu);
-    entry.innerHTML = `<span class="__soa_entry_icon" aria-hidden="true">${ACCOUNT_ICON_SVG}</span><span class="__soa_entry_label">账号</span><span class="__soa_entry_badge" hidden></span>`;
+    entry.innerHTML = `<span class="__soa_entry_icon" aria-hidden="true">${ACCOUNT_ICON_SVG}</span><span class="__soa_entry_label">登录态</span><span class="__soa_entry_badge" hidden></span>`;
     bindAccountEntryEvents(entry);
 
     if (nav.firstChild) nav.insertBefore(entry, nav.firstChild);
@@ -2282,26 +964,25 @@
     menu.id = IDS.accountMenu;
     menu.className = "__soa_account_menu";
     menu.setAttribute("role", "dialog");
-    menu.setAttribute("aria-label", "登录账号");
+    menu.setAttribute("aria-label", "登录状态");
     menu.setAttribute("aria-hidden", "true");
     menu.style.display = "none";
     menu.innerHTML = `
       <div class="__soa_menu_head">
-        <span class="__soa_menu_heading">登录账号</span>
-        <button class="__soa_menu_renew" type="button" data-action="renew-all" title="立即为所有已保存账号续期本地保存有效期，并确认当前登录">全部续期</button>
+        <span class="__soa_menu_heading">登录状态</span>
       </div>
-      <span class="__soa_login_label" id="${IDS.loginStatus}">登录保持：检查中…</span>
-      <div class="__soa_account_list" id="${IDS.loginAccounts}"></div>
+      <span class="__soa_login_label" id="${IDS.loginStatus}">检查中…</span>
+      <div class="__soa_menu_actions">
+        <button class="__soa_acct_btn is_primary" type="button" data-action="restore-login">恢复登录</button>
+        <button class="__soa_acct_btn is_danger" type="button" data-action="clear-login">清除已保存</button>
+      </div>
       <div class="__soa_menu_feedback" id="${IDS.accountFeedback}" aria-live="polite"></div>
     `;
     menu.addEventListener("click", event => {
       const actionEl = event.target?.closest?.("[data-action]");
       if (!actionEl) return;
       event.preventDefault();
-      handleAccountAction(
-        actionEl.dataset.action,
-        actionEl.dataset.accountId || ""
-      );
+      handleAccountAction(actionEl.dataset.action);
     });
     document.body.appendChild(menu);
     return menu;
@@ -2330,7 +1011,6 @@
       "keydown",
       event => {
         if (!accountMenuOpen || event.key !== "Escape") return;
-        if (event.target?.closest?.(".__soa_remark_input")) return;
         event.preventDefault();
         event.stopPropagation();
         closeAccountMenu({ restoreFocus: true });
@@ -2380,7 +1060,6 @@
     const onLogin = isLoginRoute();
     const loginEl = document.getElementById(IDS.accountEntryLogin);
     const portalEl = document.getElementById(IDS.accountEntryPortal);
-    let entryCreated = false;
 
     if (onLogin) {
       if (portalEl) portalEl.remove();
@@ -2396,7 +1075,6 @@
       if (!entry) {
         entry = createLoginAccountEntry();
         document.body.appendChild(entry);
-        entryCreated = true;
       }
       positionLoginAccountEntry(entry);
     } else {
@@ -2404,6 +1082,7 @@
 
       const nav = document.querySelector(".layout-nav");
       if (!nav) {
+        if (portalEl) portalEl.remove();
         if (accountMenuOpen) closeAccountMenu();
         return;
       }
@@ -2412,7 +1091,6 @@
       if (!entry || !nav.contains(entry)) {
         if (entry) entry.remove();
         entry = createPortalAccountEntry(nav);
-        entryCreated = true;
       }
     }
 
@@ -2428,15 +1106,13 @@
           positionAccountMenu();
         } else {
           closeAccountMenu();
+          return;
         }
       }
     }
 
-    // 入口创建当下立即刷新徽标与说明，避免等待下一次同步。
-    if (entryCreated) updateAccountEntryUi();
+    updateAccountEntryUi();
   }
-
-  let accountEnsureTimer = null;
 
   function scheduleEnsureAccountEntries() {
     if (accountEnsureTimer) return;
@@ -2461,8 +1137,8 @@
     }
 
     const anchorRect = anchor.getBoundingClientRect();
-    const menuWidth = menu.offsetWidth || 304;
-    const menuHeight = menu.offsetHeight || 280;
+    const menuWidth = menu.offsetWidth || 288;
+    const menuHeight = menu.offsetHeight || 150;
     const gap = 8;
     const isPortal = anchor.id === IDS.accountEntryPortal;
 
@@ -2503,6 +1179,18 @@
       `${Math.round(originX)}px ${Math.round(originY)}px`;
   }
 
+  function getAccountStatusSummary(state) {
+    if (loginPersistUnavailable) {
+      return "登录态保持未启用（缺少 GM_cookie / 存储权限）";
+    }
+    if (loginCookieAccessBlocked) {
+      return "需在篡改猴允许访问 Cookie（含 HttpOnly）";
+    }
+    if (!state) return "暂无保存的登录态";
+    const label = state.label ? `（${state.label}）` : "";
+    return `已保存登录态${label}，关闭浏览器后可自动恢复`;
+  }
+
   function updateAccountEntryUi() {
     const entries = [
       document.getElementById(IDS.accountEntryPortal),
@@ -2510,21 +1198,9 @@
     ].filter(Boolean);
     if (!entries.length) return;
 
-    const vault = readLoginVault();
-    const count = vault.accounts.length;
-    const blocked =
-      loginCookieAccessBlocked || loginPersistUnavailable;
-
-    let summary;
-    if (loginPersistUnavailable) {
-      summary = "登录态保持未启用（缺少 GM_cookie / 存储权限）";
-    } else if (loginCookieAccessBlocked) {
-      summary = "需在篡改猴允许访问 Cookie（含 HttpOnly）";
-    } else if (count) {
-      summary = `已保存 ${count} 个账号，点击切换、续期或备注`;
-    } else {
-      summary = "暂无保存账号";
-    }
+    const state = readLoginState();
+    const blocked = isAccountBlocked();
+    const summary = getAccountStatusSummary(state);
 
     for (const entry of entries) {
       const isOpen =
@@ -2533,9 +1209,9 @@
       entry.classList.toggle("is_blocked", blocked);
       entry.setAttribute("aria-expanded", isOpen ? "true" : "false");
 
-      const titleText = `SOA 账号：${summary}`;
+      const titleText = `SOA 登录态：${summary}`;
       if (entry.title !== titleText) entry.title = titleText;
-      const ariaText = `登录账号，${summary}`;
+      const ariaText = `登录状态，${summary}`;
       if (entry.getAttribute("aria-label") !== ariaText) {
         entry.setAttribute("aria-label", ariaText);
       }
@@ -2548,8 +1224,8 @@
       if (blocked) {
         badgeText = "!";
         badgeHidden = false;
-      } else if (count > 0) {
-        badgeText = String(count);
+      } else if (state) {
+        badgeText = "✓";
         badgeHidden = false;
       }
 
@@ -2558,6 +1234,73 @@
         badge.textContent = badgeText;
       }
     }
+  }
+
+  function updateLoginMenuContent() {
+    const menu = document.getElementById(IDS.accountMenu);
+    if (!menu) return;
+
+    const state = readLoginState();
+    const blocked = isAccountBlocked();
+    const summary = getAccountStatusSummary(state);
+    let text;
+
+    if (loginPersistUnavailable) {
+      text = "未启用：缺少 GM_cookie / 脚本存储权限";
+    } else if (loginCookieAccessBlocked) {
+      text =
+        "需在篡改猴允许访问 Cookie（含 HttpOnly）。请到篡改猴 → 管理面板 → 设置 → 配置模式「高级」→「安全」→「允许脚本访问 Cookie」选择「所有 / All」，然后刷新页面。";
+    } else if (state) {
+      const label = state.label ? `${state.label} · ` : "";
+      text = isLoginRoute()
+        ? `已保存登录态：${label}点「恢复登录」直接进入门户`
+        : `已保存登录态：${label}关闭浏览器后重新打开会自动恢复`;
+    } else {
+      text = isLoginRoute()
+        ? "暂无已保存的登录态，登录一次后会自动保存"
+        : "暂无已保存的登录态，登录后会自动保存";
+    }
+
+    const status = document.getElementById(IDS.loginStatus);
+    if (status) {
+      if (status.textContent !== text) status.textContent = text;
+      status.classList.toggle("is_warn", blocked);
+    }
+
+    const restoreBtn = menu.querySelector(
+      '[data-action="restore-login"]'
+    );
+    const clearBtn = menu.querySelector(
+      '[data-action="clear-login"]'
+    );
+
+    if (restoreBtn) {
+      const showRestore = Boolean(state) && !blocked;
+      if (restoreBtn.hidden !== !showRestore) {
+        restoreBtn.hidden = !showRestore;
+      }
+    }
+    if (clearBtn) {
+      const showClear = Boolean(state);
+      if (clearBtn.hidden !== !showClear) {
+        clearBtn.hidden = !showClear;
+      }
+    }
+
+    // 状态摘要保持可访问性语义。
+    menu.setAttribute("aria-label", `登录状态：${summary}`);
+  }
+
+  function refreshAccountUi() {
+    ensureAccountEntries();
+    if (accountMenuOpen) {
+      updateLoginMenuContent();
+      positionAccountMenu();
+    }
+  }
+
+  function updateLoginStatusUi() {
+    refreshAccountUi();
   }
 
   function showAccountFeedback(text, isError = false) {
@@ -2591,61 +1334,51 @@
     }
   }
 
-  function handleAccountAction(action, accountId) {
-    if (action === "clear-login" || action === "remove-account") {
-      removeSavedLogin(accountId).then(result => {
-        if (!result || !result.removed) return;
-        notifyAccount(
-          result.wasCurrent
-            ? "已清除当前账号的登录态，下次启动需重新登录"
-            : "已删除该账号的保存记录"
-        );
-      });
+  function handleAccountAction(action) {
+    if (action === "restore-login") {
+      notifyAccount("正在恢复已保存的登录态…");
+      restoreLoginState({ manual: true })
+        .then(result => {
+          if (result?.restored) {
+            notifyAccount(
+              `已恢复 ${result.restored} 个 Cookie，正在刷新页面…`
+            );
+            return;
+          }
+          if (result?.reason === "empty") {
+            notifyAccount("没有可恢复的登录态", true);
+          } else if (result?.reason === "unavailable") {
+            notifyAccount("当前浏览器未授权 GM_cookie", true);
+          } else {
+            notifyAccount("恢复失败，请检查篡改猴 Cookie 权限", true);
+          }
+        })
+        .catch(error => {
+          console.warn("[SOA布局] 手动恢复登录态失败：", error);
+          notifyAccount("恢复失败，请稍后重试", true);
+        });
       return true;
     }
 
-    if (action === "switch-account") {
-      notifyAccount(
-        isLoginRoute()
-          ? "正在用已保存的登录态登录…"
-          : "正在切换账号…"
-      );
-      switchToSavedAccount(accountId).then(result => {
-        if (result && !result.ok) {
-          notifyAccount(result.message || "切换失败", true);
+    if (action === "clear-login") {
+      deleteSavedLoginState();
+      notifyAccount("已清除保存的登录态");
+      refreshAccountUi();
+      (async () => {
+        try {
+          const cookies = await listLoginCookies();
+          const authCookies = cookies.filter(
+            cookie => isLoginAuthCookie(cookie) && cookie.value
+          );
+          if (hasAuthCore(authCookies)) {
+            suppressedLoginFingerprint = cookieFingerprint(
+              serializeAuthCookies(authCookies)
+            );
+          }
+        } catch {
+          // 忽略
         }
-      });
-      return true;
-    }
-
-    if (action === "edit-remark") {
-      beginRemarkEdit(accountId);
-      return true;
-    }
-
-    if (action === "save-remark") {
-      const input = document.querySelector(
-        `#${IDS.accountMenu} .__soa_remark_input`
-      );
-      saveRemarkFromInput(input);
-      return true;
-    }
-
-    if (action === "cancel-remark") {
-      editingRemarkAccountId = "";
-      updateLoginStatusUi();
-      return true;
-    }
-
-    if (action === "renew-all") {
-      renewAllSavedLogins().then(count => {
-        notifyAccount(
-          count
-            ? `已为 ${count} 个账号续期（本地保存有效期 30 天）`
-            : "没有可续期的账号",
-          !count
-        );
-      });
+      })();
       return true;
     }
 
@@ -2666,12 +1399,11 @@
 
     accountMenuOpen = true;
     accountMenuAnchorEl = anchor;
-    editingRemarkAccountId = "";
 
     menu.style.display = "flex";
     menu.setAttribute("aria-hidden", "false");
     showAccountFeedback("");
-    updateLoginStatusUi();
+    refreshAccountUi();
     positionAccountMenu();
 
     if (
@@ -2698,7 +1430,6 @@
 
     const anchor = accountMenuAnchorEl;
     accountMenuOpen = false;
-    editingRemarkAccountId = "";
     accountMenuAnchorEl = null;
 
     if (anchor) {
@@ -2761,170 +1492,60 @@
     }
   }
 
-  function updateLoginStatusUi() {
-    ensureAccountEntries();
-    updateAccountEntryUi();
-
-    const el = document.getElementById(IDS.loginStatus);
-    const list = document.getElementById(IDS.loginAccounts);
-
-    if (!el && !list) return;
-
-    if (loginPersistUnavailable) {
-      if (el) {
-        el.textContent = "登录保持：未启用（缺少 GM_cookie 权限）";
-        el.classList.add("is_warn");
-      }
-      if (list) {
-        const hint = `<div class="__soa_account_empty">当前浏览器未授权 GM_cookie / 脚本存储，无法保存登录态。</div>`;
-        if (list.dataset.lastHtml !== hint) {
-          list.dataset.lastHtml = hint;
-          list.innerHTML = hint;
-        }
-      }
-      if (accountMenuOpen) positionAccountMenu();
-      return;
-    }
-
-    if (loginCookieAccessBlocked) {
-      if (el) {
-        el.textContent =
-          "登录保持：需在篡改猴允许访问 Cookie（含 HttpOnly）";
-        el.classList.add("is_warn");
-      }
-      if (list) {
-        const hint = `<div class="__soa_account_empty">请到篡改猴 → 管理面板 → 设置 → 配置模式「高级」→「安全」→「允许脚本访问 Cookie」选择「所有 / All」，然后刷新页面。</div>`;
-        if (list.dataset.lastHtml !== hint) {
-          list.dataset.lastHtml = hint;
-          list.innerHTML = hint;
-        }
-      }
-      if (accountMenuOpen) positionAccountMenu();
-      return;
-    }
-
-    const vault = readLoginVault();
-    const current = findCurrentAccount(vault);
-    const now = Date.now();
-    const onLoginPage = isLoginRoute();
-
-    if (el) {
-      el.classList.remove("is_warn");
-
-      if (pendingLoginCandidate) {
-        el.textContent = vault.accounts.length
-          ? `已保存 ${vault.accounts.length} 个账号 · 新登录账号待确认保存`
-          : "检测到新登录账号 · 请在弹窗中确认是否保存";
-      } else if (onLoginPage) {
-        el.textContent = vault.accounts.length
-          ? `已保存 ${vault.accounts.length} 个账号 · 点「登录」用已存登录态进入`
-          : "登录后在门户确认保存，就能在这里一键登录";
-      } else if (!vault.accounts.length) {
-        el.textContent = readLoginSuppress()
-          ? "登录保持：当前账号未保存"
-          : "登录保持：登录后自动记住账号";
-      } else if (current) {
-        el.textContent = `当前账号：${getAccountTitle(
-          current
-        )} · 已保存 ${vault.accounts.length} 个账号`;
-      } else {
-        el.textContent = `已保存 ${vault.accounts.length} 个账号 · 点击切换即可登录`;
-      }
-    }
-
-    if (!list) return;
-
-    // 正在编辑备注时不重建列表，避免输入焦点丢失；
-    // 但刚进入编辑态、列表里还没有输入框时要允许渲染出输入框。
-    if (
-      editingRemarkAccountId &&
-      list.querySelector(".__soa_remark_input")
-    ) {
-      if (accountMenuOpen) positionAccountMenu();
-      return;
-    }
-
-    const html = renderLoginAccountsHtml(vault, current, now);
-
-    if (list.dataset.lastHtml !== html) {
-      list.dataset.lastHtml = html;
-      list.innerHTML = html;
-      bindRemarkInputEvents(list);
-    }
-
-    if (accountMenuOpen) positionAccountMenu();
-  }
-
   /* ---------- 启动 ---------- */
 
   function startLoginPersistence() {
+    suppressedLoginFingerprint = "";
     if (!isLoginPersistenceAvailable()) {
       loginPersistUnavailable = true;
-      updateLoginStatusUi();
+      refreshAccountUi();
       console.warn(
-        "[SOA布局] 未授权 GM_cookie / GM 存储，登录态持久化未启用"
+        "[SOA布局] 未授权 GM_cookie / GM 存储，登录态保存未启用"
       );
       return;
     }
 
     (async () => {
       try {
-        const result = await restoreLoginCookiesIfNeeded();
-        if (result.reloading) return;
+        const result = await restoreLoginState();
+        if (result?.reloading) return;
       } catch (error) {
         console.warn("[SOA布局] 恢复登录态失败：", error);
-
         if (/not supported|permission|denied|access/i.test(String(error))) {
           loginCookieAccessBlocked = true;
-          updateLoginStatusUi();
         }
       }
 
       if (isLoginRoute()) {
-        markCurrentAccountInvalidIfNeeded();
-        updateLoginStatusUi();
+        refreshAccountUi();
       } else {
-        try {
-          await syncLoginBackup({ force: true });
-        } catch {
-          // 忽略
-        }
+        await syncLoginState({ force: true });
       }
+
+      setInterval(checkLoginSessionState, LOGIN.checkIntervalMs);
 
       setInterval(() => {
         if (document.hidden) return;
-
         if (isLoginRoute()) {
-          markCurrentAccountInvalidIfNeeded();
+          refreshAccountUi();
         } else {
-          syncLoginBackup();
+          syncLoginState();
         }
       }, LOGIN.syncIntervalMs);
 
-      setInterval(checkLoginSessionState, 1500);
-
-      if (!loginUiTickBound) {
-        loginUiTickBound = true;
-        setInterval(() => {
-          if (isPanelOpen() || accountMenuOpen) {
-            updateLoginStatusUi();
-          }
-        }, LOGIN.uiTickMs);
-      }
-
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) return;
-        checkLoginSessionState();
-
-        if (!isLoginRoute()) syncLoginBackup();
-        else markCurrentAccountInvalidIfNeeded();
-
-        updateLoginStatusUi();
+        if (isLoginRoute()) {
+          checkLoginSessionState();
+          refreshAccountUi();
+        } else {
+          syncLoginState();
+        }
       });
 
       window.addEventListener("pageshow", event => {
-        if (event.persisted) {
-          syncLoginBackup({ force: true });
+        if (event.persisted && !isLoginRoute()) {
+          syncLoginState({ force: true });
         }
       });
     })();
@@ -4634,8 +3255,8 @@
         font-size: 11.5px;
       }
 
-      /* ---------- 账号入口（门户顶栏 / 登录框右侧） ---------- */
-      
+      /* ---------- 登录态入口（门户顶栏 / 登录框右侧） ---------- */
+
       .__soa_account_entry {
         appearance: none;
         -webkit-appearance: none;
@@ -4653,12 +3274,12 @@
           color .18s ease,
           transform .18s cubic-bezier(.2, .9, .25, 1);
       }
-      
+
       .__soa_account_entry:focus-visible {
         outline: 2px solid rgba(45, 140, 240, .78);
         outline-offset: 2px;
       }
-      
+
       #${IDS.accountEntryPortal} {
         display: inline-flex;
         align-items: center;
@@ -4680,22 +3301,22 @@
         backdrop-filter: blur(10px) saturate(160%);
         -webkit-backdrop-filter: blur(10px) saturate(160%);
       }
-      
+
       #${IDS.accountEntryPortal}:hover {
         border-color: rgba(255, 255, 255, .54);
         background: rgba(255, 255, 255, .24);
         transform: translateY(-1px);
       }
-      
+
       #${IDS.accountEntryPortal}:active {
         transform: scale(.96);
       }
-      
+
       #${IDS.accountEntryPortal}.is_open {
         border-color: rgba(255, 255, 255, .66);
         background: rgba(255, 255, 255, .28);
       }
-      
+
       #${IDS.accountEntryLogin} {
         position: fixed;
         top: 0;
@@ -4715,7 +3336,7 @@
           0 6px 18px rgba(15, 23, 42, .12),
           0 1px 3px rgba(15, 23, 42, .06);
       }
-      
+
       #${IDS.accountEntryLogin}:hover {
         border-color: rgba(45, 140, 240, .46);
         background: #fff;
@@ -4725,16 +3346,16 @@
           0 1px 3px rgba(15, 23, 42, .06);
         transform: translateY(-1px);
       }
-      
+
       #${IDS.accountEntryLogin}:active {
         transform: scale(.94);
       }
-      
+
       #${IDS.accountEntryLogin}.is_open {
         border-color: rgba(45, 140, 240, .56);
         color: #1f7ae0;
       }
-      
+
       .__soa_account_entry .__soa_entry_icon {
         display: inline-flex;
         align-items: center;
@@ -4743,19 +3364,19 @@
         height: 15px;
         flex: 0 0 auto;
       }
-      
+
       .__soa_account_entry .__soa_entry_icon svg {
         display: block;
         width: 15px;
         height: 15px;
       }
-      
+
       #${IDS.accountEntryLogin} .__soa_entry_icon,
       #${IDS.accountEntryLogin} .__soa_entry_icon svg {
         width: 18px;
         height: 18px;
       }
-      
+
       .__soa_account_entry .__soa_entry_badge {
         position: absolute;
         top: -5px;
@@ -4776,11 +3397,11 @@
         box-sizing: border-box;
         box-shadow: 0 2px 6px rgba(15, 23, 42, .18);
       }
-      
+
       .__soa_account_entry .__soa_entry_badge[hidden] {
         display: none !important;
       }
-      
+
       #${IDS.accountEntryPortal} .__soa_entry_badge {
         top: -7px;
         right: -5px;
@@ -4788,20 +3409,20 @@
         background: #fff;
         color: #2767ff;
       }
-      
+
       #${IDS.accountEntryPortal}.is_blocked .__soa_entry_badge {
         border-color: #fff;
         background: #ffb020;
         color: #1d2129;
       }
-      
+
       #${IDS.accountEntryLogin}.is_blocked .__soa_entry_badge {
         background: #ffb020;
         color: #1d2129;
       }
-      
-      /* ---------- 账号下拉菜单 ---------- */
-      
+
+      /* ---------- 登录状态下拉菜单 ---------- */
+
       #${IDS.accountMenu} {
         position: fixed;
         top: 0;
@@ -4809,7 +3430,7 @@
         z-index: 100000;
         display: flex;
         flex-direction: column;
-        width: 304px;
+        width: 288px;
         max-width: calc(100vw - 24px);
         max-height: calc(100vh - 24px);
         box-sizing: border-box;
@@ -4828,7 +3449,7 @@
         font-size: 12.5px;
         line-height: 1.45;
       }
-      
+
       #${IDS.accountMenu} .__soa_menu_head {
         display: flex;
         align-items: center;
@@ -4836,215 +3457,78 @@
         gap: 8px;
         margin-bottom: 4px;
       }
-      
+
       #${IDS.accountMenu} .__soa_menu_heading {
         color: #1d2129;
         font-size: 13px;
         font-weight: 700;
         letter-spacing: -.01em;
       }
-      
-      #${IDS.accountMenu} .__soa_menu_renew {
-        flex: 0 0 auto;
-        height: 24px;
-        padding: 0 9px;
-        border: 1px solid rgba(45, 140, 240, .24);
-        border-radius: 999px;
-        background: rgba(45, 140, 240, .08);
-        color: #2d8cf0;
-        font-size: 10.5px;
-        font-weight: 600;
-        line-height: 22px;
-        cursor: pointer;
-        transition:
-          border-color .16s ease,
-          background .16s ease,
-          transform .16s cubic-bezier(.2, .9, .25, 1);
-      }
-      
-      #${IDS.accountMenu} .__soa_menu_renew:hover {
-        border-color: rgba(45, 140, 240, .48);
-        background: rgba(45, 140, 240, .14);
-      }
-      
-      #${IDS.accountMenu} .__soa_menu_renew:active {
-        transform: scale(.95);
-      }
-      
+
       #${IDS.accountMenu} .__soa_login_label {
         display: block;
-        margin-bottom: 8px;
+        margin-bottom: 10px;
         color: #4e5969;
         font-size: 11.5px;
-        line-height: 1.5;
+        line-height: 1.55;
+        overflow-wrap: anywhere;
       }
-      
+
       #${IDS.accountMenu} .__soa_login_label.is_warn {
         color: #b76e00;
       }
-      
-      #${IDS.accountMenu} .__soa_account_list {
+
+      #${IDS.accountMenu} .__soa_menu_actions {
         display: flex;
-        flex-direction: column;
         gap: 6px;
-        max-height: min(296px, calc(100vh - 210px));
-        overflow-y: auto;
-        padding-right: 1px;
-        scrollbar-width: thin;
-        overscroll-behavior: contain;
       }
-      
-      #${IDS.accountMenu} .__soa_account_list:empty {
-        display: none;
-      }
-      
-      #${IDS.accountMenu} .__soa_account_empty {
-        padding: 8px 9px;
-        border-radius: 9px;
-        background: rgba(29, 33, 41, .035);
-        color: #86909c;
-        font-size: 11px;
-        line-height: 1.55;
-      }
-      
-      #${IDS.accountMenu} .__soa_account {
-        padding: 8px 9px 7px;
-        border: 1px solid rgba(29, 33, 41, .08);
-        border-radius: 10px;
-        background: rgba(255, 255, 255, .58);
-        transition:
-          border-color .16s ease,
-          background .16s ease,
-          box-shadow .16s ease;
-      }
-      
-      #${IDS.accountMenu} .__soa_account:hover {
-        border-color: rgba(29, 33, 41, .14);
-        background: rgba(255, 255, 255, .80);
-      }
-      
-      #${IDS.accountMenu} .__soa_account.is_current {
-        border-color: rgba(45, 140, 240, .42);
-        background: rgba(45, 140, 240, .07);
-        box-shadow: inset 0 0 0 1px rgba(45, 140, 240, .06);
-      }
-      
-      #${IDS.accountMenu} .__soa_account.is_editing {
-        border-color: rgba(45, 140, 240, .45);
-        background: rgba(255, 255, 255, .92);
-      }
-      
-      #${IDS.accountMenu} .__soa_account_top {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        min-width: 0;
-      }
-      
-      #${IDS.accountMenu} .__soa_account_name {
-        min-width: 0;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        color: #1d2129;
-        font-size: 12.5px;
-        font-weight: 600;
-        letter-spacing: -.01em;
-      }
-      
-      #${IDS.accountMenu} .__soa_account_badge {
-        flex: 0 0 auto;
-        margin-left: auto;
-        padding: 1px 6px;
-        border-radius: 999px;
-        background: rgba(45, 140, 240, .13);
-        color: #2d8cf0;
-        font-size: 10px;
-        font-weight: 600;
-        line-height: 1.5;
-      }
-      
-      #${IDS.accountMenu} .__soa_account_sub {
-        margin-top: 1px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        color: #86909c;
-        font-size: 10.5px;
-      }
-      
-      #${IDS.accountMenu} .__soa_account_meta {
-        margin-top: 3px;
-        color: #6b7280;
-        font-size: 10.5px;
-        line-height: 1.45;
-      }
-      
-      #${IDS.accountMenu} .__soa_account_meta.is_invalid {
-        color: #d54941;
-      }
-      
-      #${IDS.accountMenu} .__soa_account_actions {
-        display: flex;
-        justify-content: flex-end;
-        gap: 5px;
-        margin-top: 6px;
-      }
-      
+
       #${IDS.accountMenu} .__soa_acct_btn {
-        height: 24px;
-        padding: 0 8px;
+        flex: 1 1 auto;
+        height: 28px;
+        padding: 0 10px;
         border: 1px solid rgba(29, 33, 41, .10);
-        border-radius: 7px;
+        border-radius: 8px;
         background: rgba(255, 255, 255, .66);
         color: #4e5969;
-        font-size: 11px;
-        line-height: 22px;
+        font-size: 11.5px;
+        line-height: 26px;
         cursor: pointer;
+        white-space: nowrap;
         transition:
           border-color .16s ease,
           color .16s ease,
           background .16s ease,
           transform .16s cubic-bezier(.2, .9, .25, 1);
       }
-      
+
       #${IDS.accountMenu} .__soa_acct_btn:hover {
         border-color: rgba(45, 140, 240, .45);
         background: rgba(255, 255, 255, .92);
         color: #2d8cf0;
       }
-      
+
       #${IDS.accountMenu} .__soa_acct_btn:active {
         transform: scale(.95);
       }
-      
+
       #${IDS.accountMenu} .__soa_acct_btn.is_primary {
         border-color: rgba(45, 140, 240, .35);
         background: rgba(45, 140, 240, .10);
         color: #2d8cf0;
         font-weight: 600;
       }
-      
+
       #${IDS.accountMenu} .__soa_acct_btn.is_danger:hover {
         border-color: rgba(213, 73, 65, .42);
         background: rgba(213, 73, 65, .06);
         color: #d54941;
       }
-      
-      #${IDS.accountMenu} .__soa_remark_input {
-        width: 100%;
-        height: 28px;
-        padding: 0 8px;
-        border: 1px solid rgba(45, 140, 240, .55);
-        border-radius: 8px;
-        background: #fff;
-        color: #1d2129;
-        font-size: 12px;
-        outline: none;
-        box-sizing: border-box;
-        box-shadow: 0 0 0 3px rgba(45, 140, 240, .13);
+
+      #${IDS.accountMenu} .__soa_acct_btn[hidden] {
+        display: none !important;
       }
-      
+
       #${IDS.accountMenu} .__soa_menu_feedback {
         margin-top: 8px;
         padding: 6px 8px;
@@ -5054,16 +3538,15 @@
         font-size: 11px;
         line-height: 1.45;
       }
-      
+
       #${IDS.accountMenu} .__soa_menu_feedback:empty {
         display: none;
       }
-      
+
       #${IDS.accountMenu} .__soa_menu_feedback.is_error {
         background: rgba(213, 73, 65, .08);
         color: #d54941;
       }
-      
 
       #${IDS.panel} .__soa_actions {
         display: flex;
@@ -5206,118 +3689,12 @@
         user-select: none !important;
       }
 
-      /* ---------- 新账号保存确认弹窗 ---------- */
-
-      #${IDS.loginPrompt} {
-        position: fixed;
-        right: 20px;
-        bottom: 20px;
-        z-index: 100001;
-        width: 304px;
-        max-width: calc(100vw - 24px);
-        padding: 14px 14px 12px;
-        border: 1px solid rgba(255, 255, 255, .66);
-        border-radius: 16px;
-        background: rgba(255, 255, 255, .86);
-        backdrop-filter: blur(24px) saturate(180%);
-        -webkit-backdrop-filter: blur(24px) saturate(180%);
-        color: #1d2129;
-        box-shadow:
-          0 20px 50px rgba(15, 23, 42, .20),
-          0 2px 8px rgba(15, 23, 42, .08);
-        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text",
-          "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-        font-size: 13px;
-        line-height: 1.45;
-        box-sizing: border-box;
-      }
-
-      #${IDS.loginPrompt} .__soa_prompt_head {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        margin-bottom: 4px;
-      }
-
-      #${IDS.loginPrompt} .__soa_prompt_title {
-        color: #1d2129;
-        font-size: 13.5px;
-        font-weight: 700;
-        letter-spacing: -.015em;
-      }
-
-      #${IDS.loginPrompt} .__soa_prompt_tag {
-        margin-left: auto;
-        padding: 1px 7px;
-        border-radius: 999px;
-        background: rgba(45, 140, 240, .12);
-        color: #2d8cf0;
-        font-size: 10px;
-        font-weight: 600;
-        line-height: 1.6;
-      }
-
-      #${IDS.loginPrompt} .__soa_prompt_text {
-        color: #4e5969;
-        font-size: 11.5px;
-        line-height: 1.55;
-      }
-
-      #${IDS.loginPrompt} .__soa_prompt_actions {
-        display: flex;
-        justify-content: flex-end;
-        gap: 7px;
-        margin-top: 10px;
-      }
-
-      #${IDS.loginPrompt} .__soa_prompt_btn {
-        height: 28px;
-        padding: 0 12px;
-        border: 1px solid rgba(29, 33, 41, .10);
-        border-radius: 8px;
-        background: rgba(255, 255, 255, .68);
-        color: #4e5969;
-        font-size: 11.5px;
-        line-height: 26px;
-        cursor: pointer;
-        transition:
-          border-color .16s ease,
-          color .16s ease,
-          background .16s ease,
-          transform .16s cubic-bezier(.2, .9, .25, 1);
-      }
-
-      #${IDS.loginPrompt} .__soa_prompt_btn:hover {
-        border-color: rgba(45, 140, 240, .45);
-        background: rgba(255, 255, 255, .92);
-        color: #2d8cf0;
-      }
-
-      #${IDS.loginPrompt} .__soa_prompt_btn:active {
-        transform: scale(.96);
-      }
-
-      #${IDS.loginPrompt} .__soa_prompt_btn.is_primary {
-        border-color: rgba(45, 140, 240, .45);
-        background: #2d8cf0;
-        color: #fff;
-        font-weight: 600;
-        box-shadow: 0 4px 12px rgba(45, 140, 240, .24);
-      }
-
-      #${IDS.loginPrompt} .__soa_prompt_btn.is_primary:hover {
-        background: #287ddc;
-        color: #fff;
-      }
-
       /* ---------- 无障碍 / 减弱视觉特效 ---------- */
 
       @media (prefers-reduced-motion: reduce) {
         #${IDS.button},
         #${IDS.panel},
         #${IDS.panel} *,
-        #${IDS.loginPrompt},
-        #${IDS.loginPrompt} *,
         #${IDS.accountMenu},
         #${IDS.accountMenu} *,
         .__soa_account_entry,
@@ -5360,12 +3737,6 @@
 
         #${IDS.button} {
           background: #2d8cf0 !important;
-          backdrop-filter: none !important;
-          -webkit-backdrop-filter: none !important;
-        }
-
-        #${IDS.loginPrompt} {
-          background: #fff !important;
           backdrop-filter: none !important;
           -webkit-backdrop-filter: none !important;
         }
@@ -5764,7 +4135,6 @@
     if (!panel || !panelOpen) return;
 
     panelOpen = false;
-    editingRemarkAccountId = "";
     button?.setAttribute("aria-expanded", "false");
 
     const finish = () => {
@@ -5817,8 +4187,6 @@
       "keydown",
       e => {
         if (e.key === "Escape" && isPanelOpen()) {
-          // 备注输入框内的 ESC 只取消编辑，不关闭面板。
-          if (e.target?.closest?.(".__soa_remark_input")) return;
           e.preventDefault();
           e.stopPropagation();
           closePanel();
@@ -6130,7 +4498,7 @@
         applyCurrentLayout();
 
         console.log(
-          `[SOA布局] v5.1 初始化完成。` +
+          `[SOA布局] v5.2 初始化完成。` +
           `列数：${getSavedColumns()}，` +
           `模块宽度：${getSavedCardWidth()}px，` +
           `列间距：${getSavedColumnGap()}px。`
