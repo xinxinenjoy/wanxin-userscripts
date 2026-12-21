@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         发票-1.1全局页面
 // @namespace    https://tampermonkey.net/
-// @version      6.70
+// @version      6.72
 // @description  发票全局页面：优化SOA发票页面的表格布局，全局指的是通过左上角订单中心-订单开票进入的开票页面，需要自行手动维护对应的单位名称才可以正常显示。请在代码内搜索“文案替换表”自行配置。
 
 // @match        https://checkup-soa3.health-100.cn/*
@@ -6178,8 +6178,25 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     return YPY_H5_PREFIX + encodeURIComponent(bytesToBase64(cipher));
   }
 
-  /* 一个模块固定 2 CSS px（跟票易通那张 200px 的码密度一致），按 devicePixelRatio 放大画布保证不糊 */
-  function drawQr(canvas, text) {
+  /* ---- 二维码卡片整图（2026-12-21） ----------------------------------------
+     弹窗里显示、复制图片、保存 PNG 都用同一张 canvas（所见即所得）：
+       上区 = 订单名称 + SOA 编号，下区 = 二维码 + 发票信息，
+       中间一条虚线裁剪线 —— 发给别人看「哪笔订单」，给客户时沿虚线裁掉上区即可。
+     订单信息跟「左键点击来源」同一套（2026-12-21 晚）：
+       ① 这张发票详情里的 orderItemDTOS（orderCode 裸号 + orderName）——
+          合并开票页 #/merge-order-invoice 路由没有 orderCode 也能拿到订单；
+       ② 裸号查订单中心搜索 /soa/api/v2/order/page 取最新完整 order_code（改过是 -N）；
+       ③ /soa/api/v1/order/info 取 order_name（失败用详情 orderName 兜底）。 */
+  const QR_CARD_WIDTH = 430;
+  const QR_CARD_FONT =
+    "-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif";
+  const QR_ORDER_ROUTE_PREFIX = "#/order/invoice";
+  const QR_ORDER_INFO_URL = "/soa/api/v1/order/info";
+  const QR_ORDER_SEARCH_URL = "/soa/api/v2/order/page";
+  const qrOrderInfoCache = new Map(); // orderCode → { orderName, at }
+
+  /* 一个模块固定 2 CSS px（跟票易通那张 200px 的码密度一致），整卡按 DPR 放大保证不糊 */
+  function buildQrModel(text) {
     let qr = null;
     for (let type = 1; type <= 40 && !qr; type += 1) {
       try {
@@ -6191,37 +6208,372 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
         // 容量不够，升版本继续试
       }
     }
-    if (!qr) return false;
+    return qr ? { qr, count: qr.getModuleCount(), quiet: 4 } : null;
+  }
 
-    const count = qr.getModuleCount();
-    const quiet = 4;
-    const moduleCss = 2;
-    const cssSize = (count + quiet * 2) * moduleCss;
-    const ratio = Math.min(3, window.devicePixelRatio || 1);
-    const pixels = Math.round(cssSize * ratio);
+  function fitQrCardText(ctx, text, maxWidth) {
+    const value = String(text || "");
+    if (ctx.measureText(value).width <= maxWidth) return value;
+    let cut = value;
+    while (cut.length > 1 && ctx.measureText(cut + "…").width > maxWidth) {
+      cut = cut.slice(0, -1);
+    }
+    return cut + "…";
+  }
 
-    canvas.width = pixels;
-    canvas.height = pixels;
-    canvas.style.width = cssSize + "px";
-    canvas.style.height = cssSize + "px";
+  function wrapQrCardText(ctx, text, maxWidth, maxLines) {
+    const value = String(text || "");
+    const lines = [];
+    let rest = value;
+    while (rest && lines.length < maxLines) {
+      if (ctx.measureText(rest).width <= maxWidth) {
+        lines.push(rest);
+        break;
+      }
+      if (lines.length === maxLines - 1) {
+        lines.push(fitQrCardText(ctx, rest, maxWidth));
+        break;
+      }
+      let cut = rest.length;
+      while (cut > 1 && ctx.measureText(rest.slice(0, cut)).width > maxWidth) {
+        cut -= 1;
+      }
+      lines.push(rest.slice(0, cut));
+      rest = rest.slice(cut);
+    }
+    return lines;
+  }
 
-    const ctx = canvas.getContext("2d");
-    ctx.fillStyle = "#fff";
-    ctx.fillRect(0, 0, pixels, pixels);
-    ctx.fillStyle = "#000";
-    const unit = pixels / (count + quiet * 2);
-    for (let row = 0; row < count; row += 1) {
-      for (let col = 0; col < count; col += 1) {
-        if (!qr.isDark(row, col)) continue;
-        ctx.fillRect(
-          Math.round((col + quiet) * unit),
-          Math.round((row + quiet) * unit),
-          Math.ceil(unit),
-          Math.ceil(unit)
-        );
+  function roundRectPath(ctx, x, y, width, height, radius) {
+    const r = Math.min(radius, width / 2, height / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + width, y, x + width, y + height, r);
+    ctx.arcTo(x + width, y + height, x, y + height, r);
+    ctx.arcTo(x, y + height, x, y, r);
+    ctx.arcTo(x, y, x + width, y, r);
+    ctx.closePath();
+  }
+
+  function drawQrTrimLine(ctx, width, y, text) {
+    ctx.font = "11px " + QR_CARD_FONT;
+    const textW = ctx.measureText(text).width;
+    const gap = 8;
+    const leftEnd = width / 2 - textW / 2 - gap;
+    const rightStart = width / 2 + textW / 2 + gap;
+    ctx.strokeStyle = "#c9ced8";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(22, y);
+    ctx.lineTo(leftEnd, y);
+    ctx.moveTo(rightStart, y);
+    ctx.lineTo(width - 22, y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#9aa0a8";
+    ctx.textAlign = "center";
+    ctx.fillText(text, width / 2, y);
+    ctx.textAlign = "left";
+  }
+
+  /* 上区订单 + 裁剪线 + 下区（提示 / 二维码 / 淡蓝信息框），整张图就画在这一张 canvas 上 */
+  function renderQrCardCanvas(canvas, data) {
+    const W = QR_CARD_WIDTH;
+    const PAD = 22;
+    const LINE_H = 22;
+    const info = data || {};
+    const scale = Math.round(Math.min(3, Math.max(2, window.devicePixelRatio || 1)));
+    const measure = document.createElement("canvas").getContext("2d");
+
+    const url = String(info.url || "");
+    const orderName = String(info.orderName || "").trim();
+    const orderCode = String(info.orderCode || "").trim();
+    const hasOrder = !!(orderName || orderCode);
+    const qrModel = buildQrModel(url);
+    const qrSize = qrModel ? (qrModel.count + qrModel.quiet * 2) * 2 : 0;
+
+    // 上区：订单信息（标签灰、内容深；订单名过长最多折 2 行）
+    measure.font = "13px " + QR_CARD_FONT;
+    const orderRows = [];
+    if (hasOrder) {
+      const textW = W - PAD * 2;
+      if (orderName) {
+        const label = "订单名称：";
+        const labelW = measure.measureText(label).width;
+        orderRows.push({
+          label,
+          labelW,
+          lines: wrapQrCardText(measure, orderName, textW - labelW, 2),
+        });
+      }
+      if (orderCode) {
+        const label = "SOA 编号：";
+        const labelW = measure.measureText(label).width;
+        orderRows.push({
+          label,
+          labelW,
+          lines: [fitQrCardText(measure, orderCode, textW - labelW)],
+        });
       }
     }
-    return true;
+    const orderPadTop = 14;
+    const orderPadBottom = 12;
+    const trimH = hasOrder ? 30 : 0;
+    const orderLines = orderRows.reduce((sum, row) => sum + row.lines.length, 0);
+    const orderBlockH = hasOrder
+      ? orderPadTop + orderPadBottom + orderLines * LINE_H
+      : 0;
+
+    // 下区：提示 + 二维码 + 发票信息框
+    const tipText = qrModel
+      ? "请扫描下方二维码进行下载"
+      : "二维码生成失败：链接过长，请用「复制发票链接」发给客户";
+    const tipLines = wrapQrCardText(measure, tipText, W - PAD * 2, 2);
+
+    const INFO_W = 350;
+    const INFO_PAD_X = 22;
+    const INFO_PAD_Y = 14;
+    const INFO_LINE_H = 20;
+    const INFO_LINE_GAP = 8;
+    const infoRows = [
+      "发票号码：" + String(info.invoiceNo || ""),
+      "购方名称：" + String(info.purchaserName || ""),
+      "价税合计（元）：" + String(info.amount || ""),
+    ];
+    const infoH =
+      INFO_PAD_Y * 2 +
+      infoRows.length * INFO_LINE_H +
+      (infoRows.length - 1) * INFO_LINE_GAP;
+
+    const H =
+      orderBlockH +
+      trimH +
+      18 +
+      tipLines.length * LINE_H +
+      (qrModel ? 12 + qrSize + 16 : 10) +
+      infoH +
+      22;
+
+    canvas.width = Math.round(W * scale);
+    canvas.height = Math.round(H * scale);
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textBaseline = "middle";
+
+    if (hasOrder) {
+      ctx.fillStyle = "#f6f7f9";
+      ctx.fillRect(0, 0, W, orderBlockH);
+      ctx.font = "13px " + QR_CARD_FONT;
+      ctx.textAlign = "left";
+      let rowY = orderPadTop;
+      orderRows.forEach((row) => {
+        row.lines.forEach((line, index) => {
+          const baseY = rowY + index * LINE_H + LINE_H / 2;
+          if (index === 0) {
+            ctx.fillStyle = "#8a9099";
+            ctx.fillText(row.label, PAD, baseY);
+          }
+          ctx.fillStyle = "#333333";
+          ctx.fillText(line, PAD + row.labelW, baseY);
+        });
+        rowY += row.lines.length * LINE_H;
+      });
+      drawQrTrimLine(ctx, W, orderBlockH + trimH / 2, "沿虚线裁剪");
+    }
+
+    let y = orderBlockH + trimH + 18;
+    ctx.font = "13px " + QR_CARD_FONT;
+    ctx.fillStyle = "#888888";
+    ctx.textAlign = "center";
+    tipLines.forEach((line, index) => {
+      ctx.fillText(line, W / 2, y + index * LINE_H + LINE_H / 2);
+    });
+    y += tipLines.length * LINE_H;
+
+    if (qrModel) {
+      y += 12;
+      const qrX = Math.round((W - qrSize) / 2);
+      const module = 2;
+      ctx.fillStyle = "#000000";
+      for (let row = 0; row < qrModel.count; row += 1) {
+        for (let col = 0; col < qrModel.count; col += 1) {
+          if (!qrModel.qr.isDark(row, col)) continue;
+          ctx.fillRect(
+            qrX + (col + qrModel.quiet) * module,
+            y + (row + qrModel.quiet) * module,
+            module,
+            module
+          );
+        }
+      }
+      y += qrSize + 16;
+    } else {
+      y += 10;
+    }
+
+    const infoX = Math.round((W - INFO_W) / 2);
+    ctx.fillStyle = "rgba(24,144,255,.1)";
+    roundRectPath(ctx, infoX, y, INFO_W, infoH, 5);
+    ctx.fill();
+
+    ctx.textAlign = "left";
+    ctx.font = "13px " + QR_CARD_FONT;
+    ctx.fillStyle = "rgba(0,0,0,.75)";
+    infoRows.forEach((line, index) => {
+      const textY =
+        y + INFO_PAD_Y + index * (INFO_LINE_H + INFO_LINE_GAP) + INFO_LINE_H / 2;
+      ctx.fillText(
+        fitQrCardText(ctx, line, INFO_W - INFO_PAD_X * 2),
+        infoX + INFO_PAD_X,
+        textY
+      );
+    });
+  }
+
+  /* 路由参数里的 orderCode：订单开票页（#/order/invoice?…orderCode=…）才有，
+     只作详情拿不到订单号时的后备（合并开票页不带它） */
+  function readQrOrderCodeFromHash() {
+    const hash = String(location.hash || "");
+    if (!hash.startsWith(QR_ORDER_ROUTE_PREFIX)) return "";
+    const queryIndex = hash.indexOf("?");
+    if (queryIndex < 0) return "";
+    try {
+      const params = new URLSearchParams(hash.slice(queryIndex + 1));
+      return String(params.get("orderCode") || "").trim();
+    } catch (error) {
+      return "";
+    }
+  }
+
+  async function fetchQrOrderInfo(orderCode) {
+    const cached = qrOrderInfoCache.get(orderCode);
+    if (cached && Date.now() - cached.at < DOWNLOAD_CACHE_TTL) return cached;
+    try {
+      const response = await fetch(QR_ORDER_INFO_URL, {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          mnClientId: SOA_CLIENT_ID,
+        },
+        body: JSON.stringify({ orderCode }),
+      });
+      if (!response || !response.ok) return null;
+      const json = await response.json();
+      const data = (json && json.data) || {};
+      const info = {
+        orderName: String(data.order_name || data.orderName || "").trim(),
+        at: Date.now(),
+      };
+      if (qrOrderInfoCache.size >= DOWNLOAD_CACHE_MAX) {
+        qrOrderInfoCache.delete(qrOrderInfoCache.keys().next().value);
+      }
+      qrOrderInfoCache.set(orderCode, info);
+      return info;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /* 裸号 → 最新完整 order_code：跟「来源」格左键打开订单同一套查询
+     （query_words 模糊查，再按主单号精确挑一遍最高版本 -N）；查不到就用原号兜底 */
+  async function resolveQrLatestOrderCode(code) {
+    const raw = String(code || "").trim();
+    const bare = raw.split("-")[0];
+    if (!bare) return "";
+
+    try {
+      const response = await fetch(QR_ORDER_SEARCH_URL, {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          mnClientId: SOA_CLIENT_ID,
+        },
+        body: JSON.stringify({
+          page_index: 1,
+          page_size: 10,
+          statuses: [],
+          type: "LOCAL",
+          region_code: soaRegionCode || "XX",
+          standard_version: 2,
+          query_words: bare,
+          sort_type: { create_time: "down" },
+        }),
+      });
+      const json = await response.json();
+      const items =
+        (json && json.data && json.data.respPagination && json.data.respPagination.items) || [];
+
+      let best = "";
+      let bestVersion = -1;
+      items.forEach((item) => {
+        const full = item && typeof item.order_code === "string" ? item.order_code : "";
+        if (!full) return;
+        if (item.main_order_code !== bare && full !== bare && !full.startsWith(bare + "-")) {
+          return;
+        }
+        const version = full === bare ? 0 : Number(full.slice(bare.length + 1)) || 0;
+        if (version > bestVersion) {
+          bestVersion = version;
+          best = full;
+        }
+      });
+      return best || raw;
+    } catch (error) {
+      return raw;
+    }
+  }
+
+  /* 订单信息：跟「左键点击来源」同一套（2026-12-21 晚）
+     ① 这张发票详情里的 orderItemDTOS（orderCode 裸号 + orderName）——合并开票页也能拿到；
+     ② 裸号查最新完整 order_code（订单改过是 -N，点来源打开的就是最新版本）；
+     ③ /order/info 取 order_name，失败用详情里的 orderName 兜底；
+        详情拿不到订单号时再用路由里的 orderCode 兜底。 */
+  async function resolveQrOrderInfo(applyCode) {
+    let detailCode = "";
+    let detailName = "";
+    if (applyCode) {
+      try {
+        const data = await fetchDetailData(applyCode);
+        const items = (data && Array.isArray(data.orderItemDTOS) && data.orderItemDTOS) || [];
+        const first = items.find(
+          (item) => item && typeof item.orderCode === "string" && item.orderCode.trim()
+        );
+        if (first) {
+          detailCode = first.orderCode.trim();
+          detailName = typeof first.orderName === "string" ? first.orderName.trim() : "";
+        }
+      } catch (error) {
+        // 详情取不到就走路由兜底
+      }
+    }
+
+    const bare = detailCode || readQrOrderCodeFromHash();
+    if (!bare) return null;
+
+    const orderCode = (await resolveQrLatestOrderCode(bare)) || bare;
+    const info = await fetchQrOrderInfo(orderCode);
+    return {
+      orderCode,
+      orderName: (info && info.orderName) || detailName,
+    };
+  }
+
+  /* 弹窗先出二维码（不阻塞），订单信息回来再补上区；关了 / 换了票就不补 */
+  function attachQrOrderInfo(invoice, invoiceNo, url, applyCode) {
+    resolveQrOrderInfo(applyCode)
+      .then((order) => {
+        if (!order) return;
+        const panel = document.getElementById(QR_PANEL_ID);
+        if (!panel || panel.dataset.tmClosing === "1") return;
+        if (panel.dataset.link !== url) return;
+        showQrPanel(invoice, invoiceNo, url, order);
+      })
+      .catch(() => {});
   }
 
   function closeQrPanel() {
@@ -6235,7 +6587,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
   }
 
   /* 样式照票易通后台「发票发送/下载」那张弹窗抄的（2026-12-09 红领巾指定）：
-     灰字提示 + 200px 二维码 + 淡蓝信息框 + 两个描边按钮，客户看着跟票易通自己发的没差别。 */
+     灰字提示 + 200px 二维码 + 淡蓝信息框，客户看着跟票易通自己发的没差别。
+     2026-12-21：卡片内容整张画进 canvas（见 renderQrCardCanvas）——弹窗只留标题栏 + 图 + 按钮，
+     复制图片 / 保存 PNG 直接输出这张图（上区订单信息可沿虚线裁掉）。 */
   function ensureQrPanel() {
     let panel = document.getElementById(QR_PANEL_ID);
     if (panel) return panel;
@@ -6255,27 +6609,24 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       "opacity:0;transition:opacity 180ms cubic-bezier(.22,.61,.36,1);",
       "font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;color:rgba(0,0,0,.85)}",
       "div#" + QR_PANEL_ID + ".is-shown{opacity:1}",
-      "div#" + QR_PANEL_ID + " .tm-qr-card{width:430px;max-width:94vw;max-height:92vh;overflow:auto;",
+      "div#" + QR_PANEL_ID + " .tm-qr-card{width:430px;max-width:94vw;max-height:92vh;",
+      "display:flex;flex-direction:column;overflow:hidden;",
       "background:#fff;border-radius:6px;box-shadow:0 12px 40px rgba(0,0,0,.2);",
       "transform:scale(.985);transition:transform 180ms cubic-bezier(.22,.61,.36,1)}",
       "div#" + QR_PANEL_ID + ".is-shown .tm-qr-card{transform:scale(1)}",
       "@media (prefers-reduced-motion: reduce){",
       "div#" + QR_PANEL_ID + " .tm-qr-card,div#" + QR_PANEL_ID + ".is-shown .tm-qr-card{transform:none;transition:none}}",
       "div#" + QR_PANEL_ID + " .tm-qr-head{display:flex;align-items:center;justify-content:space-between;",
-      "padding:14px 18px;border-bottom:1px solid #f0f0f0}",
+      "flex:0 0 auto;padding:14px 18px;border-bottom:1px solid #f0f0f0}",
       "div#" + QR_PANEL_ID + " .tm-qr-title{font-size:15px;font-weight:600}",
       "div#" + QR_PANEL_ID + " .tm-qr-x{border:0;background:none;font-size:20px;line-height:1;",
       "color:#999;cursor:pointer;padding:0 4px;border-radius:4px}",
       "div#" + QR_PANEL_ID + " .tm-qr-x:hover{color:#333;background:#f5f5f5}",
       "div#" + QR_PANEL_ID + " .tm-qr-x:focus-visible{outline:2px solid #1890ff;outline-offset:2px}",
-      "div#" + QR_PANEL_ID + " .tm-qr-tip{color:#888;font-size:13px;text-align:center;margin:20px 0 16px}",
-      "div#" + QR_PANEL_ID + " canvas{display:block;margin:0 auto;width:200px;height:200px}",
-      "div#" + QR_PANEL_ID + " .tm-qr-info{margin:16px 24px 0;padding:16px 24px;max-width:350px;",
-      "background:rgba(24,144,255,.1);border-radius:5px;font-size:13px;color:rgba(0,0,0,.75)}",
-      "div#" + QR_PANEL_ID + " .tm-qr-line{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
-      "div#" + QR_PANEL_ID + " .tm-qr-line+.tm-qr-line{margin-top:8px}",
-      "div#" + QR_PANEL_ID + " .tm-qr-actions{display:flex;justify-content:center;gap:16px;",
-      "margin:20px 0 18px}",
+      "div#" + QR_PANEL_ID + " .tm-qr-body{flex:1 1 auto;min-height:0;overflow:auto;background:#fff}",
+      "div#" + QR_PANEL_ID + " .tm-qr-canvas{display:block;width:100%;height:auto}",
+      "div#" + QR_PANEL_ID + " .tm-qr-actions{display:flex;justify-content:center;gap:14px;",
+      "flex:0 0 auto;padding:12px 16px;border-top:1px solid #f0f0f0;background:#fff}",
       "div#" + QR_PANEL_ID + " .tm-qr-btn{padding:5px 16px;border:1px solid #1890ff;border-radius:2px;",
       "background:#fff;color:#1890ff;cursor:pointer;font-size:13px;",
       "transition:background 150ms,border-color 150ms,color 150ms,transform 100ms}",
@@ -6292,15 +6643,10 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       '<div class="tm-qr-card">' +
       '<div class="tm-qr-head"><span class="tm-qr-title">发票二维码</span>' +
       '<button type="button" class="tm-qr-x" aria-label="关闭">×</button></div>' +
-      '<div class="tm-qr-tip">请扫描下方二维码进行下载</div>' +
-      "<canvas></canvas>" +
-      '<div class="tm-qr-info">' +
-      '<div class="tm-qr-line">发票号码：<span class="tm-qr-no"></span></div>' +
-      '<div class="tm-qr-line">购方名称：<span class="tm-qr-buyer"></span></div>' +
-      '<div class="tm-qr-line">价税合计（元）：<span class="tm-qr-amount"></span></div>' +
-      "</div>" +
+      '<div class="tm-qr-body"><canvas class="tm-qr-canvas"></canvas></div>' +
       '<div class="tm-qr-actions">' +
-      '<button type="button" class="tm-qr-btn" data-act="qr">复制二维码</button>' +
+      '<button type="button" class="tm-qr-btn" data-act="image">复制图片</button>' +
+      '<button type="button" class="tm-qr-btn" data-act="save">保存 PNG</button>' +
       '<button type="button" class="tm-qr-btn" data-act="link">复制发票链接</button>' +
       "</div>" +
       "</div>";
@@ -6317,7 +6663,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       event.stopPropagation();
 
       const act = button.dataset.act;
-      const canvas = panel.querySelector("canvas");
+      const canvas = panel.querySelector(".tm-qr-canvas");
       const label = button.textContent;
 
       if (act === "link") {
@@ -6329,15 +6675,25 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
         return;
       }
 
-      if (act === "qr") {
+      if (act === "image") {
         button.disabled = true;
         const ok = await copyCanvasImage(canvas);
         button.disabled = false;
-        button.textContent = ok ? "已复制" : "浏览器不支持，已改下载";
-        if (!ok) downloadCanvas(canvas, panel.dataset.fileName || "发票二维码.png");
+        button.textContent = ok ? "已复制" : "复制失败";
         setTimeout(() => {
           button.textContent = label;
-        }, 1600);
+        }, 1800);
+        return;
+      }
+
+      if (act === "save") {
+        button.disabled = true;
+        downloadCanvas(canvas, panel.dataset.fileName || "发票二维码.png");
+        button.disabled = false;
+        button.textContent = "已保存";
+        setTimeout(() => {
+          button.textContent = label;
+        }, 1200);
       }
     });
 
@@ -6393,26 +6749,26 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     }
   }
 
-  function showQrPanel(invoice, invoiceNo, url) {
+  function showQrPanel(invoice, invoiceNo, url, order) {
     const panel = ensureQrPanel();
-    const canvas = panel.querySelector("canvas");
+    const canvas = panel.querySelector(".tm-qr-canvas");
     const amount =
       invoice && invoice.amountWithTax != null
         ? Number(invoice.amountWithTax).toFixed(6)
         : "";
+    const orderInfo = order || null;
 
-    panel.querySelector(".tm-qr-no").textContent = invoiceNo;
-    panel.querySelector(".tm-qr-buyer").textContent =
-      (invoice && invoice.purchaserName) || "";
-    panel.querySelector(".tm-qr-amount").textContent = amount;
     panel.dataset.link = url;
     panel.dataset.fileName = "发票二维码_" + invoiceNo + ".png";
 
-    if (!drawQr(canvas, url)) {
-      panel.querySelector(".tm-qr-tip").textContent =
-        "二维码生成失败：链接过长，请用「复制发票链接」发给客户";
-      panel.querySelector('[data-act="qr"]').disabled = true;
-    }
+    renderQrCardCanvas(canvas, {
+      url,
+      invoiceNo,
+      purchaserName: (invoice && invoice.purchaserName) || "",
+      amount,
+      orderName: (orderInfo && orderInfo.orderName) || "",
+      orderCode: (orderInfo && orderInfo.orderCode) || "",
+    });
 
     /* 显示（2026-12-12）：面板默认 display:none —— 以前建 DOM 那一刻就 flex，
        所以点「二维码」会先闪出一个空白卡片，等接口回来才填内容。 */
@@ -6427,6 +6783,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const cached = qrLinkCache.get(applyCode);
     if (cached && Date.now() - cached.at < DOWNLOAD_CACHE_TTL) {
       showQrPanel(cached.invoice, cached.invoiceNo, cached.url);
+      attachQrOrderInfo(cached.invoice, cached.invoiceNo, cached.url, applyCode);
       return;
     }
 
@@ -6468,6 +6825,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     }
 
     showQrPanel(invoice, invoiceNo, url);
+    attachQrOrderInfo(invoice, invoiceNo, url, applyCode);
     showDownloadTip("二维码已生成，可直接给客户扫", true);
   }
 
