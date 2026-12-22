@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         发票-1.1全局页面
 // @namespace    https://tampermonkey.net/
-// @version      6.72
+// @version      6.73
 // @description  发票全局页面：优化SOA发票页面的表格布局，全局指的是通过左上角订单中心-订单开票进入的开票页面，需要自行手动维护对应的单位名称才可以正常显示。请在代码内搜索“文案替换表”自行配置。
 
 // @match        https://checkup-soa3.health-100.cn/*
@@ -8634,7 +8634,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
   const PREVIEW_ITEM_TAX_PREFIX = "*生产生活服务*";
   function formatPreviewItemName(name) {
     const text = normText(name);
-    if (!text || text === "—" || text.startsWith("*")) return text;
+    // 空名称 / 归一化占位横杠都当空（2026-12-22：预览里空的就是空的，不画「—」）
+    if (!text || text === "—" || text === "-") return "";
+    if (text.startsWith("*")) return text;
     return text.includes("医疗服务") ? PREVIEW_ITEM_TAX_PREFIX + text : text;
   }
 
@@ -8651,7 +8653,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       buyerName: row.customer || "",
       buyerTaxNo: row.customerCode || "",
       sellerName: seller.title,
-      // 销方税号取「页面配置 → 销方公司」里填的值；没填时票面画「—」
+      // 销方税号取「页面配置 → 销方公司」里填的值；没填时票面留空（不画横杠）
       sellerTaxNo: seller.taxNo,
       items: items || [],
       totalAmount: total,
@@ -8710,7 +8712,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     );
     const sellerTaxLines = wrapPreviewLines(
       measure,
-      "统一社会信用代码/纳税人识别号：" + (data.sellerTaxNo || "—"),
+      "统一社会信用代码/纳税人识别号：" + (data.sellerTaxNo || ""),
       infoTextW,
       3
     );
@@ -8749,13 +8751,12 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     };
     const itemLayouts = items.map((item) => {
       measure.font = bodyFont;
-      const baseLines = wrapPreviewLines(measure, formatPreviewItemName(item.name) || "—", colW[0] - 20, 4);
-      const lines = baseLines.length ? baseLines : ["—"];
+      const baseLines = wrapPreviewLines(measure, formatPreviewItemName(item.name), colW[0] - 20, 4);
       return {
         item,
-        lines,
+        lines: baseLines,
         tax: resolveItemTax(item),
-        rawH: Math.max(40, lines.length * lineH + 16),
+        rawH: Math.max(40, baseLines.length * lineH + 16),
       };
     });
     const rowsTotalH = itemLayouts.reduce((sum, entry) => sum + entry.rawH, 0);
@@ -8958,38 +8959,39 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       });
       ctx.textAlign = "center";
       const midY = y + rawH / 2 + 5;
-      const specText = item.specifications ? item.specifications : "—";
-      const unitText = item.unit ? item.unit : "—";
+      // 空的就是空的（2026-12-22）：接口没给的字段（规格型号/单位/数量/单价…）一律留白，不画「—」
+      const specText = item.specifications ? String(item.specifications).trim() : "";
+      const unitText = item.unit ? String(item.unit).trim() : "";
       const qtyText =
-        item.qty === null || item.qty === undefined ? "—" : formatQty(item.qty);
+        item.qty === null || item.qty === undefined ? "" : formatQty(item.qty);
       // 单价取不含税金额 / 数量（免税时与价税合计 / 数量相同）
       const priceValue =
         item.qty && item.qty > 0 && Number.isFinite(tax.baseAmount)
           ? tax.baseAmount / item.qty
           : item.unitPrice;
       const priceText =
-        priceValue === null || priceValue === undefined
-          ? "—"
+        priceValue === null || priceValue === undefined || !Number.isFinite(Number(priceValue))
+          ? ""
           : formatPreviewMoney(priceValue).replace(/\.00$/, "");
       const amountText = Number.isFinite(item.amount)
         ? formatPreviewMoney(tax.baseAmount)
-        : "—";
+        : "";
       ctx.fillStyle = PREVIEW_INK;
       // 规格型号（详情接口 specifications，如「无」）；过长折两行，别压到单位列
       measure.font = bodyFont;
-      const specLines = wrapPreviewLines(measure, specText, colW[1] - 10, 2);
+      const specLines = specText ? wrapPreviewLines(measure, specText, colW[1] - 10, 2) : [];
       if (specLines.length <= 1) {
-        ctx.fillText(specLines[0] || "—", colCenter(1), midY);
+        if (specLines.length) ctx.fillText(specLines[0], colCenter(1), midY);
       } else {
         const specTop = y + rawH / 2 - ((specLines.length - 1) * 15) / 2 + 5;
         specLines.forEach((line, index) => {
           ctx.fillText(line, colCenter(1), specTop + index * 15);
         });
       }
-      ctx.fillText(unitText, colCenter(2), midY);
-      ctx.fillText(qtyText, colCenter(3), midY);
-      ctx.fillText(priceText, colCenter(4), midY);
-      ctx.fillText(amountText, colCenter(5), midY);
+      if (unitText) ctx.fillText(unitText, colCenter(2), midY);
+      if (qtyText) ctx.fillText(qtyText, colCenter(3), midY);
+      if (priceText) ctx.fillText(priceText, colCenter(4), midY);
+      if (amountText) ctx.fillText(amountText, colCenter(5), midY);
       ctx.fillText(tax.rateText, colCenter(6), midY);
       ctx.fillText(tax.taxText, colCenter(7), midY);
       y += rawH;
