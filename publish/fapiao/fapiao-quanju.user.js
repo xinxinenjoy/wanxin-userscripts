@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         发票-1.1全局页面
 // @namespace    https://tampermonkey.net/
-// @version      6.73
+// @version      6.76
 // @description  发票全局页面：优化SOA发票页面的表格布局，全局指的是通过左上角订单中心-订单开票进入的开票页面，需要自行手动维护对应的单位名称才可以正常显示。请在代码内搜索“文案替换表”自行配置。
 
 // @match        https://checkup-soa3.health-100.cn/*
@@ -200,6 +200,19 @@
 
   let TEXT_REPLACE = { ...DEFAULT_TEXT_REPLACE };
   let SELLER_PROFILES = DEFAULT_SELLERS.map((item) => ({ ...item }));
+
+  /* ---- 抬头核对（2026-12-24）：开票客户（抬头）≠ 发票对应订单的订单名称时，在开票客户格下面挂一行小字 ----
+     用途：同时处理好几个订单时扫一眼，发现「这张票的抬头和订单名对不上」。
+     订单名称来自详情接口 data.orderItemDTOS[].orderName（拉商品明细时顺带拿到，不额外发请求）。
+     订单名称里带下面任一关键词的算「聚合单」（市场部 / 散户这类，一张单下挂着很多不同单位的客户，
+     抬头本来就不会出现在订单名里）⇒ 跳过不提醒。关键词在设置面板「抬头核对」里可改，
+     存两页共用的 tm-fapiao-settings.titleCheckIgnore。
+     ⚠️ 必须声明在 loadSettings() 之前：它在加载时就会读 shared.titleCheckIgnore 写这里，
+        放后面会撞 const/let 的 TDZ（Cannot access before initialization）。 */
+  const DEFAULT_TITLE_CHECK_IGNORE = ["市场部", "散户", "美团", "臻选"];
+  let TITLE_CHECK_IGNORE = [...DEFAULT_TITLE_CHECK_IGNORE];
+  const TITLE_HINT_CLASS = "tm-title-hint";
+  const TITLE_ALERT_ATTR = "data-tm-title-alert";
   const columnWidths = {}; // header → px（只在用户拖动过之后才有值）
 
   function readStoredJson(key) {
@@ -318,6 +331,13 @@
       migrateSellersFromTextReplace();
     }
 
+    // 抬头核对：聚合单关键词（数组；清空 = 不跳过任何订单，每张对不上都提醒）
+    if (shared && Array.isArray(shared.titleCheckIgnore)) {
+      TITLE_CHECK_IGNORE = shared.titleCheckIgnore
+        .map((item) => String(item == null ? "" : item).trim())
+        .filter(Boolean);
+    }
+
     // 列配置只认本页自己的 key；没有（第一次装这版）就从旧版共用 key 里搬一份过来
     const own = readStoredJson(COLUMN_STORAGE_KEY);
     applyColumnConfig(own || shared);
@@ -329,6 +349,7 @@
       const shared = readStoredJson(SETTINGS_STORAGE_KEY) || {};
       shared.textReplace = TEXT_REPLACE;
       shared.sellers = SELLER_PROFILES.map((item) => ({ ...item }));
+      shared.titleCheckIgnore = TITLE_CHECK_IGNORE.slice();
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(shared));
 
       localStorage.setItem(
@@ -367,12 +388,15 @@
         所以命中缓存不等于可信 —— 还要过一道 detailStaleReasons()。
      ⚠️ 1.1 和 1.2 共用这一个 key，在全局页拉过的行，进订单页直接命中。 */
   const DETAIL_STORE_KEY = "tm-fapiao-detail-store";
-  /* v4（2026-12-19）：条目里补存 规格型号 / 商品编号 / 商品税率（预览票面要显示完整明细），
+  /* v5（2026-12-24）：条目里补存这张票对应的订单（orderItemDTOS 精简成 [裸单号, 订单名称]）——
+     刷新后命中缓存时不会再去拉详情，没存订单名称的话「抬头 ≠ 订单名」提醒和来源格单号会全丢；
+     v4 旧条目没存 → 整份作废、按队列重拉一遍。
+     v4（2026-12-19）：条目里补存 规格型号 / 商品编号 / 商品税率（预览票面要显示完整明细），
      v3 旧条目没这些字段 → 整份作废、按队列重拉一遍。
      v3（2026-11-21）：条目里多存一份「拉取当时那行的发票金额」当指纹。
      起因：发票被重新编辑（检中修改 / 同票改明细）后 applyCode 不变、明细却变了，
      只靠 30 天 TTL 命中缓存就会一直显示旧小字。列表金额是当场唯一能对上的真值。 */
-  const DETAIL_STORE_VERSION = 4;
+  const DETAIL_STORE_VERSION = 5;
   /* 失效判定（2026-11-21 用户口径）：下面四种都算「可能变过」，都要重拉 ——
        amount  金额变了（当场能对上的硬信号）
        sum     单条明细的合计 ≠ 列表金额（金额没变、明细被改）
@@ -688,6 +712,10 @@
 
   /********** 「操作」列头右侧的批量下载按钮 **********/
   const BATCH_HEAD_BTN_CLASS = "tm-batch-head-btn";
+  // 批量预览（2026-12-24）：状态放在靠前的配置区，别放 8.8 节 —— 早期同步轮询会读到，避免 TDZ
+  const PREVIEW_HEAD_BTN_CLASS = "tm-preview-head-btn";
+  const PREVIEW_BATCH_MAX = 12; // 一次批量预览最多几张（按钮贴士与校验都读它）
+  let previewBatchBusy = false;
 
   function syncBatchHeadButton(button) {
     if (!button) return;
@@ -788,6 +816,22 @@
       th.appendChild(detailBtn);
     }
     syncDetailRefreshButton(detailBtn);
+
+    // 2026-12-24：再挂一个「批量预览」—— 勾选多行 → 票面拼成一张竖向长图，一键复制
+    let previewBtn = th.querySelector(":scope > ." + PREVIEW_HEAD_BTN_CLASS);
+    if (!previewBtn) {
+      previewBtn = document.createElement("button");
+      previewBtn.type = "button";
+      previewBtn.className = PREVIEW_HEAD_BTN_CLASS;
+      previewBtn.addEventListener("mousedown", (event) => event.stopPropagation());
+      previewBtn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openPreviewPickPanel();
+      });
+      th.appendChild(previewBtn);
+    }
+    syncPreviewHeadButton(previewBtn);
   }
 
   /********** 「刷新明细」：丢本页缓存、重新拉一遍（2026-11-21） **********/
@@ -816,6 +860,32 @@
     document
       .querySelectorAll("." + DETAIL_REFRESH_BTN_CLASS)
       .forEach((button) => syncDetailRefreshButton(button));
+  }
+
+  /********** 「批量预览」按钮状态（2026-12-24） **********/
+  function syncPreviewHeadButton(button) {
+    if (!button) return;
+
+    const busy = previewBatchBusy;
+    const text = busy ? "生成中…" : "批量预览";
+    const title = busy
+      ? "正在生成票面长图，请稍候"
+      : "选几张发票，把票面拼成一张长图并一键复制到剪贴板（最多 " +
+        PREVIEW_BATCH_MAX +
+        " 张）";
+
+    // 同值不写 —— 脚本自己盯着整张表，写回一样的值也算一次变更
+    if (button.textContent !== text) button.textContent = text;
+    if (button.title !== title) button.title = title;
+
+    const hasFlag = button.classList.contains("is-busy");
+    if (hasFlag !== busy) button.classList.toggle("is-busy", busy);
+  }
+
+  function refreshPreviewHeadButtons() {
+    document
+      .querySelectorAll("." + PREVIEW_HEAD_BTN_CLASS)
+      .forEach((button) => syncPreviewHeadButton(button));
   }
 
   /* 口径与批量下载一致：表格里勾了行就只刷这些，没勾就刷本页全部。
@@ -1445,13 +1515,17 @@
       }
 
       ${scope} .ant-table-body { overflow-x: auto !important; }
-      ${scope} .ant-table-body::-webkit-scrollbar { height: 0 !important; }
-      ${scope} .ant-table-body::-webkit-scrollbar-thumb { background: transparent !important; }
-      ${scope} .ant-table-body::-webkit-scrollbar-track { background: transparent !important; }
-      ${scope} .ant-table-body {
-        scrollbar-width: none !important;
-        -ms-overflow-style: none !important;
+      /* 滚动条（2026-12-24 修）：只藏横向，竖向（右侧）要留着 ——
+         表格 body 高度固定（约 400px），行多时靠竖向滚动看后面的行；以前写的
+         scrollbar-width: none 在新版 Chrome 连竖向滚动条一起藏了，两页都看不到右侧滚动条。
+         现在用 ::-webkit-scrollbar 分开设：width 给竖向（细灰条），height:0 藏横向。 */
+      ${scope} .ant-table-body::-webkit-scrollbar { width: 8px; height: 0 !important; }
+      ${scope} .ant-table-body::-webkit-scrollbar-thumb {
+        background: #c6ccd5 !important;
+        border-radius: 4px;
       }
+      ${scope} .ant-table-body::-webkit-scrollbar-thumb:hover { background: #a9b1bd !important; }
+      ${scope} .ant-table-body::-webkit-scrollbar-track { background: transparent !important; }
 
       ${scope} .ant-table-header tr {
         display: flex !important;
@@ -1502,6 +1576,14 @@
         left: auto !important;
         right: auto !important;
       }
+      /* 固定列改成 static 后，antd 挂在 fix-right 首列上的 ::after 阴影失去定位基准 ——
+         横向滚动（ant-table-ping-right）时每个 td 的 ::after 一起叠到容器左边缘，叠成一条黑竖线
+         （2026-12-24 用户反馈「订单页滚动后左侧一条黑线」）。列已不固定，这个阴影没有意义 → 隐藏。 */
+      ${scope} .ant-table-cell-fix-right::after,
+      ${scope} .ant-table-cell-fix-left::after {
+        display: none !important;
+        content: none !important;
+      }
 
       ${scope} td[data-tm-customer="1"] {
         display: block !important;
@@ -1520,6 +1602,29 @@
       /* 名称与税号之间的「，」由 prepareCustomerCell 插入真节点，这里只保证它不被样式化 */
       ${scope} td[data-tm-customer="1"] > .tm-cust-sep {
         display: inline;
+      }
+
+      /* 抬头核对（2026-12-24）：抬头和订单名称对不上时，开票客户格下面多一行 11px 小字。
+         ⚠️ 要和金额格一样塞进 41px 的行高：上 4 + 抬头行 15 + 间距 2 + 小字 13 + 下 3 = 37。
+         ⚠️ 用低饱和琥珀色而不是红：它只是让人看一眼的提醒，不是报错。
+         ⚠️ 本段在模板字符串里，注释不许出现反引号。 */
+      ${scope} .ant-table-body td[data-tm-customer="1"][data-tm-title-alert="1"] {
+        padding-top: 4px !important;
+        padding-bottom: 3px !important;
+        line-height: 15px !important;
+      }
+      ${scope} .ant-table-body td[data-tm-customer="1"] > .tm-title-hint {
+        display: block;
+        max-width: 100%;
+        margin-top: 2px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 11px;
+        line-height: 13px;
+        font-weight: 400;
+        color: #b7791f;
+        letter-spacing: 0;
       }
 
       ${scope} td[data-tm-creator="1"] {
@@ -1821,8 +1926,10 @@
         background: #d9363e;
       }
 
-      /* 「刷新明细」（2026-11-21）：和批量下载并排，弱化成描边按钮，别两个蓝块抢眼 */
-      ${scope} .tm-detail-refresh-btn {
+      /* 「刷新明细」（2026-11-21）：和批量下载并排，弱化成描边按钮，别两个蓝块抢眼；
+         「批量预览」（2026-12-24）共用同一套描边样式 */
+      ${scope} .tm-detail-refresh-btn,
+      ${scope} .tm-preview-head-btn {
         margin-left: 6px;
         height: 20px;
         padding: 0 8px;
@@ -1838,11 +1945,13 @@
         vertical-align: middle;
         white-space: nowrap;
       }
-      ${scope} .tm-detail-refresh-btn:hover {
+      ${scope} .tm-detail-refresh-btn:hover,
+      ${scope} .tm-preview-head-btn:hover {
         background: #f0f6ff;
         color: #1a6fe0;
       }
-      ${scope} .tm-detail-refresh-btn.is-busy {
+      ${scope} .tm-detail-refresh-btn.is-busy,
+      ${scope} .tm-preview-head-btn.is-busy {
         border-color: #ff4d4f;
         color: #ff4d4f;
         background: #fff;
@@ -1996,6 +2105,11 @@
     ) {
       cleanAmountCell(cells[amountIdx]);
       ensureDetailHint(tr, amountIdx);
+    }
+
+    // 抬头核对（2026-12-24）：抬头 ≠ 订单名称时在开票客户格下面挂一行小字
+    if (customerIdx !== undefined && cells[customerIdx]) {
+      ensureTitleHint(tr, customerIdx, applyCode);
     }
 
     if (statusIdx === undefined || !cells[statusIdx]) return;
@@ -2666,6 +2780,28 @@
 
     replaceSection.append(replaceTitle, replaceTip, rowsBox, replaceActions);
 
+    // ②.5 抬头核对（2026-12-24）：抬头 ≠ 订单名称时的小字提醒 + 聚合单关键词
+    const titleSection = document.createElement("div");
+    titleSection.className = "tm-set-section";
+
+    const titleHead = document.createElement("h4");
+    titleHead.textContent = "抬头核对提醒";
+    const titleRuleTip = document.createElement("p");
+    titleRuleTip.className = "tm-set-tip";
+    titleRuleTip.textContent =
+      "列表里「开票客户（抬头）」和这张发票对应订单的「订单名称」对不上时，会在开票客户下面挂一行琥珀色小字（显示订单名称，鼠标停上去看全称）。" +
+      "订单名称里带下面任一关键词的行算聚合单（市场部 / 散户这类，一张单挂着很多不同单位的客户，抬头本来就不在订单名里），不提醒。" +
+      "多个关键词用逗号或顿号隔开；全清空 = 不跳过任何订单。改完点保存会刷新页面。";
+
+    const titleIgnoreInput = document.createElement("input");
+    titleIgnoreInput.type = "text";
+    titleIgnoreInput.className = "tm-set-input tm-set-title-ignore";
+    titleIgnoreInput.style.width = "100%";
+    titleIgnoreInput.placeholder = "聚合单关键词，例：市场部、散户、美团、臻选";
+    titleIgnoreInput.value = TITLE_CHECK_IGNORE.join("、");
+
+    titleSection.append(titleHead, titleRuleTip, titleIgnoreInput);
+
     // ② 列宽
     const widthSection = document.createElement("div");
     widthSection.className = "tm-set-section";
@@ -2975,7 +3111,7 @@
     };
 
     // 销方公司放最上方，普通文案替换紧随其后；「列」排在文案替换后面
-    body.append(sellerSection, replaceSection, colSection, widthSection, detailSection);
+    body.append(sellerSection, replaceSection, titleSection, colSection, widthSection, detailSection);
 
     const foot = document.createElement("div");
     foot.className = "tm-set-foot";
@@ -3019,6 +3155,15 @@
         });
       });
       SELLER_PROFILES = nextSellers;
+
+      // 抬头核对：聚合单关键词（逗号 / 顿号 / 分号 / 空格分隔）
+      const titleIgnoreInput = panel.querySelector(".tm-set-title-ignore");
+      if (titleIgnoreInput) {
+        TITLE_CHECK_IGNORE = titleIgnoreInput.value
+          .split(/[,，、;；\s]+/)
+          .map((kw) => kw.trim())
+          .filter(Boolean);
+      }
 
       // 列顺序 + 显隐：按面板里现在的行序读回来
       const colBox = panel.querySelector(".tm-set-cols");
@@ -3096,6 +3241,10 @@
 
     if (typeof panel.__tmRenderColumns === "function") panel.__tmRenderColumns();
     if (typeof panel.__tmResetDetailBtn === "function") panel.__tmResetDetailBtn();
+
+    // 聚合单关键词输入框：每次打开都按当前生效值回填（上次改了没保存的不留着）
+    const titleIgnoreField = panel.querySelector(".tm-set-title-ignore");
+    if (titleIgnoreField) titleIgnoreField.value = TITLE_CHECK_IGNORE.join("、");
 
     panel.querySelector(".tm-set-msg").textContent = "";
     clearTimeout(panel.__tmHideTimer);
@@ -7156,6 +7305,8 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
         at: entry.at,
         // 指纹单独存：v2 老数据没有这个字段，读的时候按 null 处理
         a: Number.isFinite(entry.amount) ? entry.amount : null,
+        // 订单 [裸单号, 订单名称]：缓存命中时不用拉详情也能画抬头提醒 / 来源格单号
+        o: (entry.orders || []).map((order) => [order.code, order.name || ""]),
         i: entry.items.map((item) => [
           item.name,
           item.unit,
@@ -7228,12 +7379,24 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
           taxRate: Number.isFinite(row[7]) ? row[7] : null,
         }));
 
+        const orders = Array.isArray(entry.o)
+          ? entry.o
+              .map((row) => ({
+                code: row && typeof row[0] === "string" ? row[0].trim() : "",
+                name: row && typeof row[1] === "string" ? row[1] : "",
+              }))
+              .filter((order) => order.code)
+          : [];
+
         detailCache.set(code, {
           items,
           at: entry.at,
           // v2 老条目没有 a ⇒ 留 null，渲染时从金额格补记（不触发重拉）
           amount: Number.isFinite(entry.a) ? entry.a : null,
+          orders,
         });
+        // 缓存命中不会走 absorbDetailData → 订单得在这里回填，否则抬头提醒 / 来源格单号全丢
+        if (orders.length) orderCodesByApply.set(code, orders);
       });
     } catch (error) {}
   }
@@ -7247,15 +7410,18 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     } catch (error) {}
   }
 
-  function setDetailCache(applyCode, items, amount) {
+  function setDetailCache(applyCode, items, amount, orders) {
     if (detailCache.size >= DETAIL_CACHE_MAX) {
       detailCache.delete(detailCache.keys().next().value);
     }
+    const orderList = Array.isArray(orders) ? orders : [];
     detailCache.set(applyCode, {
       items,
       at: Date.now(),
       amount: Number.isFinite(amount) ? amount : null,
+      orders: orderList,
     });
+    if (orderList.length) orderCodesByApply.set(applyCode, orderList);
     detailFailed.delete(applyCode);
     scheduleDetailPersist();
   }
@@ -7429,6 +7595,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
   }
 
   function refreshRowHint(applyCode) {
+    // 抬头核对只依赖详情里的订单名称（orderItemDTOS），不依赖明细有没有拉回来 → 先画它
+    refreshRowTitleHint(applyCode);
+
     const items = getCachedDetail(applyCode);
     if (!items || !observedTableRoot) return;
 
@@ -7454,6 +7623,109 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
 
     // 预览弹窗正开着这一行 → 按新明细 / 新行数据重画票面
     refreshOpenInvoicePreview(applyCode);
+  }
+
+  /******************** 6.8) 抬头核对：抬头 ≠ 订单名称 → 开票客户格下面一行小字 ********************/
+  /* 「抬头」= 列表里的开票客户（接口 customerCompanyName / 行的客户名），
+     「订单名称」= 这张发票详情 orderItemDTOS[].orderName。
+     只有当订单名称里**找不到**抬头时才提醒（双向包含：抬头 ⊂ 订单名 或 订单名 ⊂ 抬头 都算对得上），
+     因为订单名通常是「单位名 + 年份 + 美年…本地」这种带后缀的长串。
+     订单名称含聚合单关键词（市场部 / 散户…）的跳过 —— 那种单下挂着很多不同单位的客户，
+     抬头对不上订单名是正常的，提醒了反而是噪音。 */
+
+  // 比较前归一化：去掉所有空白/零宽字符，全角括号统一成半角
+  function normalizeTitleCompare(value) {
+    return String(value == null ? "" : value)
+      .replace(/[\s\u200b-\u200d\ufeff]/g, "")
+      .replace(/（/g, "(")
+      .replace(/）/g, ")")
+      .replace(/【/g, "[")
+      .replace(/】/g, "]");
+  }
+
+  function isIgnoredOrderName(orderName) {
+    if (!orderName) return false;
+    return TITLE_CHECK_IGNORE.some((kw) => kw && orderName.indexOf(kw) !== -1);
+  }
+
+  /* 返回 null = 不提醒（没拿到订单名 / 全是聚合单 / 抬头能在订单名里找到）；
+     返回字符串数组 = 不一致时要挂出来的订单名称。 */
+  function titleMismatchOrderNames(applyCode) {
+    const orders = applyCode ? orderCodesByApply.get(applyCode) : null;
+    if (!orders || !orders.length) return null;
+
+    const snap = rowSnapshot.get(applyCode);
+    let title = snap && snap.customer ? snap.customer : "";
+    if (!title && observedTableRoot) {
+      // 快照还没建（旁听还没来得及跑）：退一步从列表格子里读客户名
+      const customerIdx = getHeaderIndexMap(observedTableRoot).get("开票客户");
+      const row = customerIdx !== undefined ? findRowByApplyCode(applyCode) : null;
+      const cell = row ? row.children[customerIdx] : null;
+      const first = cell ? cell.querySelector(":scope > .ellipsis") : null;
+      title = first ? normText(first.textContent) : "";
+    }
+
+    const normalizedTitle = normalizeTitleCompare(title);
+    if (!normalizedTitle) return null;
+
+    const meaningful = [];
+    orders.forEach((entry) => {
+      const name = String((entry && entry.name) || "").trim();
+      if (!name || isIgnoredOrderName(name)) return;
+      if (!meaningful.includes(name)) meaningful.push(name);
+    });
+    if (!meaningful.length) return null;
+
+    const hit = meaningful.some((name) => {
+      const normalizedName = normalizeTitleCompare(name);
+      return (
+        normalizedName.includes(normalizedTitle) ||
+        normalizedTitle.includes(normalizedName)
+      );
+    });
+    return hit ? null : meaningful;
+  }
+
+  /* 只写开票客户格：不一致挂 / 一致或没数据就把自己的小字摘掉。同值不写，防观察器自激。 */
+  function ensureTitleHint(tr, customerIdx, applyCode) {
+    const cell = customerIdx !== undefined && tr ? tr.children[customerIdx] : null;
+    if (!cell) return;
+
+    const orderNames = titleMismatchOrderNames(applyCode);
+    const hint = cell.querySelector(":scope > .tm-title-hint");
+
+    if (!orderNames) {
+      if (hint) hint.remove();
+      if (cell.hasAttribute(TITLE_ALERT_ATTR)) cell.removeAttribute(TITLE_ALERT_ATTR);
+      return;
+    }
+
+    const orderText = orderNames.join(" / ");
+    const text = "≠ 订单名：" + orderText;
+
+    if (cell.getAttribute(TITLE_ALERT_ATTR) !== "1") {
+      cell.setAttribute(TITLE_ALERT_ATTR, "1");
+    }
+
+    let target = hint;
+    if (!target) {
+      target = document.createElement("span");
+      target.className = TITLE_HINT_CLASS;
+      cell.appendChild(target);
+    }
+    if (target.textContent !== text) target.textContent = text;
+
+    const tip = "抬头和订单名称对不上。订单名称：" + orderText;
+    if (target.title !== tip) target.title = tip;
+  }
+
+  function refreshRowTitleHint(applyCode) {
+    if (!applyCode || !observedTableRoot || !enabled) return;
+    const customerIdx = getHeaderIndexMap(observedTableRoot).get("开票客户");
+    if (customerIdx === undefined) return;
+    const row = findRowByApplyCode(applyCode);
+    if (!row) return;
+    ensureTitleHint(row, customerIdx, applyCode);
   }
 
   function queueDetailFetch(applyCode) {
@@ -7533,22 +7805,26 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const applyCode = typeof data.applyCode === "string" ? data.applyCode : "";
     if (!applyCode) return false;
 
-    setDetailCache(applyCode, normalizeDetailItems(data.taxableList), amountAtFetch);
+    // 详情响应里还带着这张发票对应的订单（orderItemDTOS）—— 裸单号留给「来源」格点击、
+    // 订单名称留给「抬头 ≠ 订单名」核对；连同明细一起存进缓存，刷新后命中缓存也不用再拉
+    const orderItems = Array.isArray(data.orderItemDTOS) ? data.orderItemDTOS : [];
+    const orderCodes = [];
+    if (orderItems.length) {
+      orderItems.forEach((item) => {
+        const code = item && typeof item.orderCode === "string" ? item.orderCode.trim() : "";
+        if (code && !orderCodes.some((entry) => entry.code === code)) {
+          orderCodes.push({ code, name: typeof item.orderName === "string" ? item.orderName : "" });
+        }
+      });
+      if (orderCodes.length) orderCodesByApply.set(applyCode, orderCodes);
+    }
+
+    setDetailCache(applyCode, normalizeDetailItems(data.taxableList), amountAtFetch, orderCodes);
     // 详情响应也带销方 / 客户 / 税号 / 金额：同步进行快照，免得下一次列表响应又判成改动
     syncRowSnapshotFromDetail(applyCode, readRowSnapshotPatch(data));
 
-    // 详情响应里还带着这张发票对应的订单（orderItemDTOS）—— 裸单号，留给「来源」格点击用
-    const orderItems = Array.isArray(data.orderItemDTOS) ? data.orderItemDTOS : [];
-    if (orderItems.length) {
-      const codes = [];
-      orderItems.forEach((item) => {
-        const code = item && typeof item.orderCode === "string" ? item.orderCode.trim() : "";
-        if (code && !codes.some((entry) => entry.code === code)) {
-          codes.push({ code, name: typeof item.orderName === "string" ? item.orderName : "" });
-        }
-      });
-      if (codes.length) orderCodesByApply.set(applyCode, codes);
-    }
+    // 订单名称到了 → 顺手刷新这一行的「抬头 ≠ 订单名」小字
+    refreshRowTitleHint(applyCode);
 
     const sellerName =
       typeof data.contractCompanyName === "string" ? data.contractCompanyName : "";
@@ -8437,7 +8713,11 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
   const PREVIEW_LINE = "#b9a685";
   const PREVIEW_PAPER = "#fdfbf6";
   const PREVIEW_DEFAULT_STATUS = "样张仅供核对，非正式发票，不作为报销凭证";
-  let previewCurrent = null; // { canvas, fileName, applyCode }
+  const PREVIEW_DEFAULT_SUB =
+    "票面数据取自当前行与商品明细；未生成的发票号码 / 开票日期留空，不编造";
+  const PREVIEW_BATCH_SUB =
+    "多张票按清单顺序竖向拼接成一张长图（从上到下）；票面数据取自各行与商品明细，未生成的发票号码 / 开票日期留空，不编造";
+  let previewCurrent = null; // { mode, canvas, fileName, applyCode, datas? }
 
   /* 金额 → 人民币大写（壹仟叁佰圆整）。纯函数，不依赖本地化接口；0 → 零圆整。 */
   function toChineseUpperAmount(value) {
@@ -8676,8 +8956,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     return safe + ".png";
   }
 
-  /* 把一行数据画成票面样张（逻辑坐标 1200×H，固定 2x 放大，导出 PNG 清晰又不至于太大） */
-  function renderInvoicePreviewCanvas(canvas, data) {
+  /* 把一行数据画成票面样张（逻辑坐标 1200×H；默认 2x 放大，导出 PNG 清晰又不至于太大；
+     批量长图传 1.5x，少占内存也能落在浏览器画布高度上限内） */
+  function renderInvoicePreviewCanvas(canvas, data, scale = 2) {
     const W = PREVIEW_W;
     const PAD = 34;
     const X0 = PAD;
@@ -8784,7 +9065,6 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const footerY = tableBottom + 36;
     const H = Math.ceil(footerY + 28);
 
-    const scale = 2;
     canvas.width = Math.round(W * scale);
     canvas.height = Math.round(H * scale);
     const ctx = canvas.getContext("2d");
@@ -9178,7 +9458,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     title.appendChild(tag);
     const sub = document.createElement("div");
     sub.className = "tm-pv-sub";
-    sub.textContent = "票面数据取自当前行与商品明细；未生成的发票号码 / 开票日期留空，不编造";
+    sub.textContent = PREVIEW_DEFAULT_SUB;
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "tm-pv-close";
@@ -9204,13 +9484,13 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
 
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
-    copyBtn.className = "tm-pv-btn";
+    copyBtn.className = "tm-pv-btn tm-pv-copy-btn";
     copyBtn.textContent = "复制图片";
     copyBtn.addEventListener("click", copyInvoicePreview);
 
     const saveBtn = document.createElement("button");
     saveBtn.type = "button";
-    saveBtn.className = "tm-pv-btn primary";
+    saveBtn.className = "tm-pv-btn tm-pv-save-btn primary";
     saveBtn.textContent = "保存 PNG";
     saveBtn.addEventListener("click", saveInvoicePreview);
 
@@ -9252,10 +9532,59 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
   function closeInvoicePreview() {
     const modal = document.getElementById(PREVIEW_MODAL_ID);
     if (modal) modal.classList.remove("is-shown");
+    // 批量长图很大（十几张拼起来上百 MB 像素），关掉就释放画布内存；下次打开重新生成
+    if (previewCurrent && previewCurrent.mode === "batch" && previewCurrent.canvas) {
+      previewCurrent.canvas.width = 0;
+      previewCurrent.canvas.height = 0;
+    }
+    previewCurrent = null;
+  }
+
+  /* 单张 / 批量共用一个弹窗：按模式切换标题、副标题与按钮文案（单张行为保持原样） */
+  function applyPreviewModeUI(mode, count) {
+    const modal = document.getElementById(PREVIEW_MODAL_ID);
+    if (!modal) return;
+    const isBatch = mode === "batch";
+    modal.dataset.mode = isBatch ? "batch" : "single";
+
+    const title = modal.querySelector(".tm-pv-title");
+    const titleText = title && title.firstChild;
+    if (titleText && titleText.nodeType === Node.TEXT_NODE) {
+      const next = isBatch ? "发票预览 · 批量" : "发票预览";
+      if (titleText.textContent !== next) titleText.textContent = next;
+    }
+
+    const sub = modal.querySelector(".tm-pv-sub");
+    if (sub) {
+      const next = isBatch ? "共 " + count + " 张 · " + PREVIEW_BATCH_SUB : PREVIEW_DEFAULT_SUB;
+      if (sub.textContent !== next) sub.textContent = next;
+    }
+
+    const copyBtn = modal.querySelector(".tm-pv-copy-btn");
+    if (copyBtn) {
+      const next = isBatch ? "复制长图" : "复制图片";
+      if (copyBtn.textContent !== next) copyBtn.textContent = next;
+      const tip = isBatch ? "把拼好的长图复制到剪贴板，直接粘贴到聊天窗口" : "";
+      if (copyBtn.title !== tip) copyBtn.title = tip;
+    }
+
+    const saveBtn = modal.querySelector(".tm-pv-save-btn");
+    if (saveBtn) {
+      const next = isBatch ? "保存全部 PNG" : "保存 PNG";
+      if (saveBtn.textContent !== next) saveBtn.textContent = next;
+      const tip = isBatch
+        ? "每张票分别保存一个 PNG（原始 2x 清晰度）；浏览器若询问是否允许下载多个文件，请点允许"
+        : "";
+      if (saveBtn.title !== tip) saveBtn.title = tip;
+    }
   }
 
   function saveInvoicePreview() {
     if (!previewCurrent || !previewCurrent.canvas) return;
+    if (previewCurrent.mode === "batch") {
+      saveBatchInvoicePreview();
+      return;
+    }
     const { canvas, fileName } = previewCurrent;
     setPreviewStatus("正在生成图片…");
     canvas.toBlob((blob) => {
@@ -9270,10 +9599,40 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     }, "image/png");
   }
 
+  /* 批量「保存全部 PNG」：逐张按单张口径（2x）重新渲染后下载；间隔 320ms 免得被浏览器拦 */
+  async function saveBatchInvoicePreview() {
+    if (!previewCurrent || previewCurrent.mode !== "batch" || !previewCurrent.datas) return;
+    const datas = previewCurrent.datas.slice();
+    setPreviewStatus("正在保存 " + datas.length + " 张 PNG…");
+    const scratch = document.createElement("canvas");
+    let saved = 0;
+    for (let i = 0; i < datas.length; i += 1) {
+      renderInvoicePreviewCanvas(scratch, datas[i]);
+      const blob = await new Promise((resolve) => scratch.toBlob(resolve, "image/png"));
+      if (blob) {
+        const url = URL.createObjectURL(blob);
+        triggerFileDownload(url, buildPreviewFileName(datas[i]));
+        saved += 1;
+      }
+      if (i < datas.length - 1) await sleep(320);
+    }
+    scratch.width = 0;
+    scratch.height = 0;
+    setPreviewStatus(
+      "已保存 " +
+        saved +
+        " 张 PNG" +
+        (saved < datas.length ? "（" + (datas.length - saved) + " 张生成失败）" : "") +
+        "；若浏览器提示是否允许下载多个文件，请点允许"
+    );
+  }
+
   async function copyInvoicePreview() {
     if (!previewCurrent || !previewCurrent.canvas) return;
+    const isBatch = previewCurrent.mode === "batch";
+    const saveLabel = isBatch ? "保存全部 PNG" : "保存 PNG";
     if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
-      setPreviewStatus("当前浏览器不支持复制图片，请点「保存 PNG」");
+      setPreviewStatus("当前浏览器不支持复制图片，请点「" + saveLabel + "」");
       return;
     }
     try {
@@ -9283,9 +9642,15 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       await navigator.clipboard.write([
         new ClipboardItem({ "image/png": blob }),
       ]);
-      setPreviewStatus("已复制图片，可直接粘贴到聊天窗口");
+      setPreviewStatus(
+        isBatch
+          ? "已复制长图（共 " +
+              (previewCurrent.datas ? previewCurrent.datas.length : 0) +
+              " 张），可直接粘贴到聊天窗口"
+          : "已复制图片，可直接粘贴到聊天窗口"
+      );
     } catch (error) {
-      setPreviewStatus("复制失败，请点「保存 PNG」后发送");
+      setPreviewStatus("复制失败，请点「" + saveLabel + "」后发送");
     }
   }
 
@@ -9299,7 +9664,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const canvas = modal.querySelector(".tm-pv-canvas");
     const data = collectInvoicePreviewData(applyCode, items);
     renderInvoicePreviewCanvas(canvas, data);
+    applyPreviewModeUI("single", 0);
     previewCurrent = {
+      mode: "single",
       canvas,
       fileName: buildPreviewFileName(data),
       applyCode,
@@ -9315,7 +9682,8 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     if (!applyCode) return;
     const modal = document.getElementById(PREVIEW_MODAL_ID);
     if (!modal || !modal.classList.contains("is-shown")) return;
-    if (!previewCurrent || previewCurrent.applyCode !== applyCode) return;
+    if (!previewCurrent || previewCurrent.mode === "batch") return;
+    if (previewCurrent.applyCode !== applyCode) return;
     // 明细缓存被清掉 / 刷新后变空也照画（空表体显示「无商品明细」），别把旧票面留在弹窗里
     const items = getCachedDetail(applyCode) || [];
     const canvas = modal.querySelector(".tm-pv-canvas");
@@ -9323,10 +9691,478 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     const data = collectInvoicePreviewData(applyCode, items);
     renderInvoicePreviewCanvas(canvas, data);
     previewCurrent = {
+      mode: "single",
       canvas,
       fileName: buildPreviewFileName(data),
       applyCode,
     };
+  }
+
+  /******************** 8.9) 批量预览（2026-12-24）：勾选几张 → 票面拼成一张竖向长图 ********************/
+  /* 页面表格本身没有行勾选框（站点没开 rowSelection，批量下载也是在自己面板里勾的），
+     所以「批量预览」点开先弹一个选票清单（和批量下载面板同款），勾完再生成。
+     ⚠️ 系统剪贴板一次只能放一张图片（微信/钉钉粘贴也只会得到一张），所以「一键复制」复制的是
+        拼好的这一张长图（从上到下依次是各张票）；想逐张发给别人的用「保存全部 PNG」。
+     拼图用 1.5x（每张 1800 宽）：12 张也能落在浏览器 canvas 高度上限内，清晰度够看票面文字。 */
+  const PREVIEW_BATCH_SCALE = 1.5;
+  const PREVIEW_BATCH_GAP = 40; // 物理像素间隔（浅灰底当分隔）
+  const PREVIEW_BATCH_MAX_H = 30000; // 超了就整体等比缩小，别碰 canvas 高度上限
+  const PREVIEW_BATCH_BG = "#f3f4f6";
+  const PREVIEW_PICK_PANEL_ID = PREVIEW_MODAL_ID + "-pick";
+
+  /* 兜底：清单接口（collectInvoiceRows）认不出任何行时，直接取本页有申请单号的行 */
+  function collectAllInvoiceCodes() {
+    const tableRoot = observedTableRoot || document.querySelector(TABLE_SELECTOR);
+    if (!tableRoot) return [];
+    const codes = [];
+    getBodyRows(tableRoot).forEach((tr) => {
+      const code = getRowApplyCode(tr);
+      if (code && !codes.includes(code)) codes.push(code);
+    });
+    return codes;
+  }
+
+  function buildBatchPreviewFileName(count) {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const stamp =
+      d.getFullYear() +
+      pad(d.getMonth() + 1) +
+      pad(d.getDate()) +
+      "_" +
+      pad(d.getHours()) +
+      pad(d.getMinutes());
+    return "发票预览_批量" + count + "张_" + stamp + ".png";
+  }
+
+  function showBatchInvoicePreview(datas, skipped) {
+    if (!datas.length) return;
+    const gap = PREVIEW_BATCH_GAP;
+    const parts = [];
+    let totalH = 0;
+    datas.forEach((data, index) => {
+      const part = document.createElement("canvas");
+      renderInvoicePreviewCanvas(part, data, PREVIEW_BATCH_SCALE);
+      parts.push(part);
+      totalH += part.height;
+      if (index > 0) totalH += gap;
+    });
+
+    const k = totalH > PREVIEW_BATCH_MAX_H ? PREVIEW_BATCH_MAX_H / totalH : 1;
+    const outW = Math.max(1, Math.round(parts[0].width * k));
+    const outH = Math.max(1, Math.round(totalH * k));
+
+    const modal = ensureInvoicePreviewModal();
+    const canvas = modal.querySelector(".tm-pv-canvas");
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = PREVIEW_BATCH_BG;
+    ctx.fillRect(0, 0, outW, outH);
+    if (k < 1) ctx.imageSmoothingQuality = "high";
+
+    let y = 0;
+    parts.forEach((part, index) => {
+      if (index > 0) y += Math.round(gap * k);
+      const h = Math.round(part.height * k);
+      ctx.drawImage(part, 0, 0, part.width, part.height, 0, y, outW, h);
+      y += h;
+      // 单张离屏画布用完立刻释放（十几张 1.5x 票面一直留着很占内存）
+      part.width = 0;
+      part.height = 0;
+    });
+
+    applyPreviewModeUI("batch", datas.length);
+    previewCurrent = {
+      mode: "batch",
+      canvas,
+      fileName: buildBatchPreviewFileName(datas.length),
+      applyCode: null,
+      datas,
+    };
+    setPreviewStatus(
+      "共 " +
+        datas.length +
+        " 张" +
+        (skipped.length ? "（跳过 " + skipped.length + " 张：无明细或明细没拉到）" : "") +
+        " · " +
+        PREVIEW_DEFAULT_STATUS
+    );
+    modal.classList.add("is-shown");
+    const body = modal.querySelector(".tm-pv-body");
+    if (body) body.scrollTop = 0;
+  }
+
+  /* 选票清单面板（和批量下载面板同款视觉；清单只给勾选 + 客户名/金额/申请单号/状态） */
+  function ensurePreviewPickPanel() {
+    let panel = document.getElementById(PREVIEW_PICK_PANEL_ID);
+    if (panel && panel.dataset.tmBuild === "1") return panel;
+    if (panel) panel.remove();
+    const oldStyle = document.getElementById(PREVIEW_PICK_PANEL_ID + "-style");
+    if (oldStyle) oldStyle.remove();
+
+    const style = document.createElement("style");
+    style.id = PREVIEW_PICK_PANEL_ID + "-style";
+    style.textContent = `
+      ${TM_TOKENS}
+      #${PREVIEW_PICK_PANEL_ID} {
+        position: fixed; inset: 0; z-index: 2147483490;
+        display: none; align-items: center; justify-content: center;
+        padding: 18px; background: rgba(15, 23, 42, .5);
+        font: var(--tm-fs-md)/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+        color: var(--tm-text-1);
+      }
+      #${PREVIEW_PICK_PANEL_ID}.is-shown { display: flex; }
+      #${PREVIEW_PICK_PANEL_ID} * { box-sizing: border-box; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-box {
+        width: min(840px, 96vw); max-height: 86vh;
+        display: flex; flex-direction: column; overflow: hidden;
+        background: #fff; border-radius: var(--tm-r-panel);
+        box-shadow: var(--tm-shadow-panel);
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-head {
+        display: flex; align-items: baseline; gap: 10px;
+        padding: 13px 18px; border-bottom: 1px solid var(--tm-line);
+        font-size: var(--tm-fs-lg); font-weight: 600; letter-spacing: -.01em;
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-sub {
+        flex: 1 1 auto; min-width: 0; font-style: normal; font-weight: 400;
+        font-size: var(--tm-fs-xs); color: var(--tm-text-3);
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-close {
+        flex: 0 0 auto; width: 28px; height: 28px; margin-right: -4px; padding: 0;
+        border: 0; border-radius: var(--tm-r-ctl); background: none;
+        color: var(--tm-text-3); font-size: 19px; line-height: 1; cursor: pointer;
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-close:hover { color: #d93a3a; background: #fff1f0; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-bar {
+        display: flex; align-items: center; gap: 8px;
+        padding: 10px 18px 8px; font-size: var(--tm-fs-sm); color: var(--tm-text-2);
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-bar label {
+        display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none;
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-count {
+        margin-left: auto; color: var(--tm-text-3); font-variant-numeric: tabular-nums;
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-count.is-over { color: #d93a3a; font-weight: 600; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-list {
+        margin: 0 18px 12px; border: 1px solid var(--tm-line);
+        border-radius: var(--tm-r-card); overflow: auto; max-height: 52vh; min-height: 60px;
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-thead,
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item {
+        display: grid; grid-template-columns: 20px minmax(0, 1fr) 130px 138px 80px;
+        align-items: center; column-gap: 10px;
+        padding-left: 12px; padding-right: 12px;
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-thead {
+        position: sticky; top: 0; z-index: 1; height: 32px;
+        background: #fafbfc; border-bottom: 1px solid var(--tm-line-2);
+        color: var(--tm-text-3); font-size: var(--tm-fs-sm);
+        box-shadow: 0 6px 8px -6px rgba(15, 23, 42, .18);
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-thead span,
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item > span {
+        min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-thead span:nth-child(3),
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-thead span:nth-child(5),
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-amount,
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-status { text-align: right; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item {
+        min-height: 38px; padding-top: 7px; padding-bottom: 7px; cursor: pointer;
+        border-bottom: 1px solid var(--tm-line);
+        transition: background var(--tm-dur) var(--tm-ease);
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item:last-child { border-bottom: none; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item:hover { background: #fafbfc; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item.is-checked { background: #e8f1ff; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item.is-checked:hover { background: #dbe9ff; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item.is-checked .tm-pk-name { color: var(--tm-blue-dark); }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item input { margin: 0; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-name { font-weight: 600; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-amount { color: var(--tm-text-2); font-variant-numeric: tabular-nums; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-code { color: var(--tm-text-3); font-size: var(--tm-fs-sm); font-variant-numeric: tabular-nums; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-status { color: var(--tm-text-2); font-size: var(--tm-fs-sm); }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-foot {
+        display: flex; align-items: center; gap: 10px;
+        padding: 10px 18px; border-top: 1px solid var(--tm-line);
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-hint {
+        min-width: 0; font-size: var(--tm-fs-xs); color: var(--tm-text-3);
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-actions { flex: 0 0 auto; display: flex; gap: 8px; margin-left: auto; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn {
+        height: 32px; padding: 0 14px; border: 1px solid var(--tm-line-2); border-radius: var(--tm-r-ctl);
+        background: #fff; color: var(--tm-text-1); font: inherit; font-size: var(--tm-fs-md); cursor: pointer;
+        transition: border-color var(--tm-dur) var(--tm-ease), color var(--tm-dur) var(--tm-ease),
+                    background var(--tm-dur) var(--tm-ease);
+      }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn:hover { border-color: var(--tm-blue); color: var(--tm-blue); }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn.primary { background: var(--tm-blue); border-color: var(--tm-blue); color: #fff; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn.primary:hover { background: var(--tm-blue-dark); border-color: var(--tm-blue-dark); color: #fff; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn:disabled { opacity: .5; cursor: not-allowed; }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn:disabled:hover { border-color: var(--tm-line-2); color: var(--tm-text-1); }
+      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn.primary:disabled:hover { background: var(--tm-blue); border-color: var(--tm-blue); color: #fff; }
+    `;
+    document.head.appendChild(style);
+
+    panel = document.createElement("div");
+    panel.id = PREVIEW_PICK_PANEL_ID;
+    panel.dataset.tmBuild = "1";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    panel.setAttribute("aria-label", "选择要批量预览的发票");
+
+    const box = document.createElement("div");
+    box.className = "tm-pk-box";
+
+    const head = document.createElement("div");
+    head.className = "tm-pk-head";
+    const title = document.createElement("span");
+    title.className = "tm-pk-title";
+    title.textContent = "批量预览";
+    const sub = document.createElement("em");
+    sub.className = "tm-pk-sub";
+    sub.textContent = "勾选要生成票面的发票，拼成一张长图后一键复制";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "tm-pk-close";
+    closeBtn.textContent = "×";
+    closeBtn.title = "关闭";
+    closeBtn.setAttribute("aria-label", "关闭");
+    head.append(title, sub, closeBtn);
+
+    const bar = document.createElement("div");
+    bar.className = "tm-pk-bar";
+    const allLabel = document.createElement("label");
+    const allBox = document.createElement("input");
+    allBox.type = "checkbox";
+    allBox.className = "tm-pk-all";
+    const allText = document.createElement("span");
+    allText.textContent = "全选";
+    allLabel.append(allBox, allText);
+    const count = document.createElement("span");
+    count.className = "tm-pk-count";
+    bar.append(allLabel, count);
+
+    const list = document.createElement("div");
+    list.className = "tm-pk-list";
+    const thead = document.createElement("div");
+    thead.className = "tm-pk-thead";
+    ["", "开票客户", "金额", "申请单号", "状态"].forEach((label) => {
+      const cell = document.createElement("span");
+      cell.textContent = label;
+      thead.appendChild(cell);
+    });
+    list.appendChild(thead);
+
+    const foot = document.createElement("div");
+    foot.className = "tm-pk-foot";
+    const hint = document.createElement("span");
+    hint.className = "tm-pk-hint";
+    hint.textContent =
+      "最多一次 " + PREVIEW_BATCH_MAX + " 张；生成后点「复制长图」即可粘贴到聊天窗口";
+    const actions = document.createElement("div");
+    actions.className = "tm-pk-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "tm-pk-btn tm-pk-cancel";
+    cancelBtn.textContent = "取消";
+    const startBtn = document.createElement("button");
+    startBtn.type = "button";
+    startBtn.className = "tm-pk-btn tm-pk-start primary";
+    startBtn.textContent = "生成预览";
+    actions.append(cancelBtn, startBtn);
+    foot.append(hint, actions);
+
+    box.append(head, bar, list, foot);
+    panel.appendChild(box);
+    document.body.appendChild(panel);
+
+    const hide = () => panel.classList.remove("is-shown");
+    panel.tmHide = hide;
+    panel.tmSync = () => {
+      const boxes = [...list.querySelectorAll(".tm-pk-item input")];
+      const checked = boxes.filter((input) => input.checked).length;
+      list.querySelectorAll(".tm-pk-item").forEach((row) => {
+        const input = row.querySelector("input");
+        row.classList.toggle("is-checked", !!(input && input.checked));
+      });
+      const over = checked > PREVIEW_BATCH_MAX;
+      count.textContent = "已选 " + checked + "/" + PREVIEW_BATCH_MAX;
+      count.classList.toggle("is-over", over);
+      allBox.checked = checked > 0 && checked === boxes.length;
+      allBox.indeterminate = checked > 0 && checked < boxes.length;
+      const disabled = checked === 0 || over;
+      startBtn.disabled = disabled;
+      startBtn.style.opacity = disabled ? ".5" : "1";
+      startBtn.style.cursor = disabled ? "not-allowed" : "pointer";
+    };
+
+    allBox.addEventListener("change", () => {
+      list.querySelectorAll(".tm-pk-item input").forEach((input) => {
+        input.checked = allBox.checked;
+      });
+      panel.tmSync();
+    });
+    list.addEventListener("change", () => panel.tmSync());
+    list.addEventListener("click", (event) => {
+      if (event.target?.closest?.("input")) return; // 点勾选框本身走原生 change
+      const row = event.target?.closest?.(".tm-pk-item");
+      if (!row) return;
+      const sel = window.getSelection && window.getSelection();
+      if (sel && !sel.isCollapsed && sel.containsNode && sel.containsNode(row, true)) return;
+      const input = row.querySelector('input[type="checkbox"]');
+      if (!input) return;
+      input.checked = !input.checked;
+      panel.tmSync();
+    });
+
+    closeBtn.addEventListener("click", hide);
+    cancelBtn.addEventListener("click", hide);
+    panel.addEventListener("mousedown", (event) => {
+      if (event.target === panel) hide();
+    });
+    document.addEventListener(
+      "keydown",
+      (event) => {
+        if (event.key !== "Escape" && event.key !== "Esc") return;
+        if (!panel.classList.contains("is-shown")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        hide();
+      },
+      true
+    );
+
+    startBtn.addEventListener("click", () => {
+      const codes = [...list.querySelectorAll(".tm-pk-item input")]
+        .filter((input) => input.checked)
+        .map((input) => input.value);
+      if (!codes.length) return;
+      hide();
+      runBatchInvoicePreview(codes);
+    });
+
+    return panel;
+  }
+
+  function openPreviewPickPanel() {
+    if (previewBatchBusy) return;
+    const items = collectInvoiceRows();
+    if (!items.length) {
+      const codes = collectAllInvoiceCodes();
+      if (!codes.length) {
+        showDownloadTip("这一页没有可预览的发票行", false);
+        return;
+      }
+      runBatchInvoicePreview(codes.slice(0, PREVIEW_BATCH_MAX));
+      return;
+    }
+
+    const panel = ensurePreviewPickPanel();
+    const list = panel.querySelector(".tm-pk-list");
+    list.querySelectorAll(".tm-pk-item").forEach((node) => node.remove());
+    const allBox = panel.querySelector(".tm-pk-all");
+    allBox.checked = false;
+    allBox.indeterminate = false;
+    const count = panel.querySelector(".tm-pk-count");
+    if (count) count.textContent = "已选 0/" + PREVIEW_BATCH_MAX;
+
+    items.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "tm-pk-item";
+      row.dataset.applyCode = item.applyCode;
+
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = item.applyCode;
+
+      const name = document.createElement("span");
+      name.className = "tm-pk-name";
+      const customer = safeReplaceText(item.customer || "");
+      name.textContent = customer || item.seller || item.applyNo || item.applyCode;
+      name.title = [item.customer || item.seller || "", item.customerCode || ""]
+        .filter(Boolean)
+        .join(" / ");
+
+      const amount = document.createElement("span");
+      amount.className = "tm-pk-amount";
+      amount.textContent = item.amount || "";
+
+      const code = document.createElement("span");
+      code.className = "tm-pk-code";
+      code.textContent = item.applyNo || item.applyCode;
+      code.title = item.applyCode;
+
+      const status = document.createElement("span");
+      status.className = "tm-pk-status";
+      status.textContent = item.status || "";
+      status.title = item.status || "";
+
+      row.append(box, name, amount, code, status);
+      list.appendChild(row);
+    });
+
+    panel.tmSync();
+    panel.classList.add("is-shown");
+    list.scrollTop = 0;
+  }
+
+  /* 真正干活：缺明细的现拉详情 → 逐张画票面 → 拼长图进预览弹窗 */
+  async function runBatchInvoicePreview(codes) {
+    if (previewBatchBusy) return;
+    const uniqueCodes = [];
+    (codes || []).forEach((code) => {
+      if (code && !uniqueCodes.includes(code)) uniqueCodes.push(code);
+    });
+    if (!uniqueCodes.length) {
+      showDownloadTip("没有选中要预览的发票", false);
+      return;
+    }
+    if (uniqueCodes.length > PREVIEW_BATCH_MAX) {
+      showDownloadTip("一次最多生成 " + PREVIEW_BATCH_MAX + " 张，请少选几张", false);
+      return;
+    }
+
+    previewBatchBusy = true;
+    refreshPreviewHeadButtons();
+    const skipped = [];
+    const datas = [];
+    try {
+      for (let i = 0; i < uniqueCodes.length; i += 1) {
+        if (!enabled) return;
+        const code = uniqueCodes[i];
+        let items = getCachedDetail(code);
+        if (!items) {
+          // 缓存没有（新行 / 刚被刷新过）：现拉一次详情写回缓存（和表格小字同一套口径）
+          const data = await fetchDetailData(code);
+          if (data) {
+            absorbDetailData(data, readAmountNumberByCode(code));
+            items = getCachedDetail(code);
+          }
+          await sleep(DETAIL_FETCH_GAP);
+        }
+        if (!items || !items.length) {
+          skipped.push(code);
+          continue;
+        }
+        datas.push(collectInvoicePreviewData(code, items));
+      }
+      if (!enabled) return;
+      if (!datas.length) {
+        showDownloadTip("没有可生成的发票预览（明细没拉到或为空）", false);
+        return;
+      }
+      showBatchInvoicePreview(datas, skipped);
+    } finally {
+      previewBatchBusy = false;
+      refreshPreviewHeadButtons();
+    }
   }
 
   /******************** 9) 复制：按页面可视列顺序输出 ********************/
@@ -9443,10 +10279,12 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       }
     }
 
-    // 金额格下面挂着「数量 × 单价」那行小字，复制时不该被带出去
-    if (cell.querySelector(":scope > .tm-qty-hint")) {
+    // 金额格下面挂着「数量 × 单价」、开票客户格下面挂着「抬头 ≠ 订单名」——这些脚本挂的小字复制时不该被带出去
+    if (cell.querySelector(":scope > .tm-qty-hint, :scope > .tm-title-hint")) {
       const clone = cell.cloneNode(true);
-      clone.querySelectorAll(".tm-qty-hint").forEach((node) => node.remove());
+      clone
+        .querySelectorAll(".tm-qty-hint, .tm-title-hint")
+        .forEach((node) => node.remove());
       return normText(clone.innerText)
         .replace(/\t/g, " ")
         .replace(/[\r\n]+/g, " ");
@@ -10286,6 +11124,14 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     document
       .querySelectorAll('[data-tm-taxsplit="1"]')
       .forEach((node) => node.removeAttribute("data-tm-taxsplit"));
+
+    // 抬头核对小字也是脚本挂的，关掉时一并摘掉
+    document
+      .querySelectorAll(`.${TITLE_HINT_CLASS}`)
+      .forEach((node) => node.remove());
+    document
+      .querySelectorAll(`[${TITLE_ALERT_ATTR}]`)
+      .forEach((node) => node.removeAttribute(TITLE_ALERT_ATTR));
   }
 
   function routeCheck() {
