@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         发票-1.1全局页面
 // @namespace    https://tampermonkey.net/
-// @version      6.77
+// @version      6.79
 // @description  发票全局页面：优化SOA发票页面的表格布局，全局指的是通过左上角订单中心-订单开票进入的开票页面，需要自行手动维护对应的单位名称才可以正常显示。请在代码内搜索“文案替换表”自行配置。
 
 // @match        https://checkup-soa3.health-100.cn/*
@@ -8998,9 +8998,9 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     return safe + ".png";
   }
 
-  /* 把一行数据画成票面样张（逻辑坐标 1200×H；默认 2x 放大，导出 PNG 清晰又不至于太大；
-     批量长图传 1.5x，少占内存也能落在浏览器画布高度上限内） */
-  function renderInvoicePreviewCanvas(canvas, data, scale = 2) {
+  /* 把一行数据画成票面样张（逻辑坐标 1200×H；默认 1.6x ≈ 1920 宽 = 1080P 档，导出 PNG 够清晰又不至于太大；
+     批量长图传 PREVIEW_BATCH_SCALE = 1（1200 宽），少占内存也能落在浏览器画布高度上限内） */
+  function renderInvoicePreviewCanvas(canvas, data, scale = PREVIEW_SINGLE_SCALE, countBadge = null) {
     const W = PREVIEW_W;
     const PAD = 34;
     const X0 = PAD;
@@ -9207,6 +9207,38 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     ctx.textAlign = "right";
     ctx.fillText("发票号码：", X1 - 96, 44);
     ctx.fillText("开票日期：", X1 - 96, 72);
+
+    // 批量预览张数胶囊（2026-12-25）：票面左上角空白带（标题左侧、与右上字段同高）放一枚
+    // 淡红胶囊「共 N 张 · 第 i 张」——收到长图的人一眼知道整张图几张票、当前第几张；
+    // 红色与「（样张）」同源（#c0392b），单张预览不传 countBadge 就不画。
+    if (countBadge && countBadge.total > 0) {
+      const badgeText = "共 " + countBadge.total + " 张 · 第 " + countBadge.index + " 张";
+      ctx.save();
+      ctx.font = "600 21px " + PREVIEW_FONT;
+      const badgePadX = 15;
+      const badgeW = Math.round(ctx.measureText(badgeText).width + badgePadX * 2);
+      const badgeH = 34;
+      const badgeX = X0;
+      const badgeY = 40;
+      const badgeR = badgeH / 2;
+      ctx.beginPath();
+      ctx.moveTo(badgeX + badgeR, badgeY);
+      ctx.lineTo(badgeX + badgeW - badgeR, badgeY);
+      ctx.arc(badgeX + badgeW - badgeR, badgeY + badgeR, badgeR, -Math.PI / 2, Math.PI / 2);
+      ctx.lineTo(badgeX + badgeR, badgeY + badgeH);
+      ctx.arc(badgeX + badgeR, badgeY + badgeR, badgeR, Math.PI / 2, Math.PI * 1.5);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(192, 57, 43, 0.07)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(192, 57, 43, 0.55)";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = "#c0392b";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(badgeText, badgeX + badgeW / 2, badgeY + badgeH / 2 + 1);
+      ctx.restore();
+    }
 
     // 购买方 / 销售方信息
     strokeBox(X0, infoTop, CW, infoH);
@@ -9615,7 +9647,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       const next = isBatch ? "保存全部 PNG" : "保存 PNG";
       if (saveBtn.textContent !== next) saveBtn.textContent = next;
       const tip = isBatch
-        ? "每张票分别保存一个 PNG（原始 2x 清晰度）；浏览器若询问是否允许下载多个文件，请点允许"
+        ? "每张票分别保存一个 PNG（1920 宽 · 1080P 档）；浏览器若询问是否允许下载多个文件，请点允许"
         : "";
       if (saveBtn.title !== tip) saveBtn.title = tip;
     }
@@ -9641,7 +9673,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     }, "image/png");
   }
 
-  /* 批量「保存全部 PNG」：逐张按单张口径（2x）重新渲染后下载；间隔 320ms 免得被浏览器拦 */
+  /* 批量「保存全部 PNG」：逐张按单张口径（1.6x ≈ 1920 宽）重新渲染后下载；间隔 320ms 免得被浏览器拦 */
   async function saveBatchInvoicePreview() {
     if (!previewCurrent || previewCurrent.mode !== "batch" || !previewCurrent.datas) return;
     const datas = previewCurrent.datas.slice();
@@ -9745,8 +9777,10 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
      所以「批量预览」点开先弹一个选票清单（和批量下载面板同款），勾完再生成。
      ⚠️ 系统剪贴板一次只能放一张图片（微信/钉钉粘贴也只会得到一张），所以「一键复制」复制的是
         拼好的这一张长图（从上到下依次是各张票）；想逐张发给别人的用「保存全部 PNG」。
-     拼图用 1.5x（每张 1800 宽）：12 张也能落在浏览器 canvas 高度上限内，清晰度够看票面文字。 */
-  const PREVIEW_BATCH_SCALE = 1.5;
+     拼图用 1x（每张 1200 宽，2026-12-25 从 1.5x 下调：长图体积降到约 44%，聊天窗口里已够清楚）。 */
+  /* 单张口径（单张预览 / 保存 PNG / 批量「保存全部 PNG」逐张重渲）：1.6x ≈ 1920 宽（1080P 档，2026-12-25 从 2x 2400 宽下调）。 */
+  const PREVIEW_SINGLE_SCALE = 1.6;
+  const PREVIEW_BATCH_SCALE = 1;
   const PREVIEW_BATCH_GAP = 40; // 物理像素间隔（浅灰底当分隔）
   const PREVIEW_BATCH_MAX_H = 30000; // 超了就整体等比缩小，别碰 canvas 高度上限
   const PREVIEW_BATCH_BG = "#f3f4f6";
@@ -9772,7 +9806,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     let totalH = 0;
     datas.forEach((data, index) => {
       const part = document.createElement("canvas");
-      renderInvoicePreviewCanvas(part, data, PREVIEW_BATCH_SCALE);
+      renderInvoicePreviewCanvas(part, data, PREVIEW_BATCH_SCALE, { index: index + 1, total: datas.length });
       parts.push(part);
       totalH += part.height;
       if (index > 0) totalH += gap;
