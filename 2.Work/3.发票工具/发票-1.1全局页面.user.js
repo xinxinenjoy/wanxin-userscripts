@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         发票-1.1全局页面
 // @namespace    https://tampermonkey.net/
-// @version      6.76
+// @version      6.77
 // @description  发票全局页面：优化SOA发票页面的表格布局，全局指的是通过左上角订单中心-订单开票进入的开票页面，需要自行手动维护对应的单位名称才可以正常显示。请在代码内搜索“文案替换表”自行配置。
 
 // @match        https://checkup-soa3.health-100.cn/*
@@ -4025,7 +4025,12 @@
     return { creator: normText(cell.innerText), creatorTime: "" };
   }
 
-  function collectInvoiceRows() {
+  /* options.includeNonIssued（2026-12-25）：批量预览要看「这一页全部发票行」——
+     未开出票的行（待提交审批 / 开票中 / 作废 / 已退票…）没有「下载发票」链接，
+     但明细接口照样返回 taxableList 与订单信息，样张照样能生成；
+     批量下载保持原口径（只列有下载链接的行，没链接本来也下不了）。 */
+  function collectInvoiceRows(options) {
+    const includeNonIssued = !!(options && options.includeNonIssued);
     const table = document.querySelector(TABLE_SELECTOR);
     if (!table) return [];
 
@@ -4052,10 +4057,12 @@
     const list = [];
 
     pool.forEach((tr) => {
-      const hasLink = [...tr.querySelectorAll("a")].some(
-        (a) => normText(a.innerText) === DOWNLOAD_LINK_TEXT
-      );
-      if (!hasLink) return;
+      if (!includeNonIssued) {
+        const hasLink = [...tr.querySelectorAll("a")].some(
+          (a) => normText(a.innerText) === DOWNLOAD_LINK_TEXT
+        );
+        if (!hasLink) return;
+      }
 
       const applyCode = getRowApplyCode(tr);
       if (!applyCode || seen.has(applyCode)) return;
@@ -4313,23 +4320,10 @@
   }
 
   /********** 批量下载面板：自己勾选要下哪几张、用哪种格式 **********/
-  function ensureBatchPanel() {
-    const panelId = DOWNLOAD_MENU_ID + "-batch";
-    let panel = document.getElementById(panelId);
-
-    // 新旧两版并存时，同名面板可能是旧版建的（结构、样式都对不上），校验后重建
-    // build 4 = 多一个「打包为 ZIP」勾选框（2026-11-12），build 3 = 8 列网格 + 表头（2026-11-03）
-    if (panel && panel.dataset.tmBuild !== "4") {
-      panel.remove();
-      const oldStyle = document.getElementById(panelId + "-style");
-      if (oldStyle) oldStyle.remove();
-      panel = null;
-    }
-    if (panel) return panel;
-
-    const style = document.createElement("style");
-    style.id = panelId + "-style";
-    style.textContent = `
+  /* 批量下载 / 批量预览两个清单面板共用同一套外观与动效（2026-12-25 对齐）：
+     各自用 #panelId 作用域，规则逐条相同，避免又长成「两个毫不相干的东西」。 */
+  function buildBatchPanelCss(panelId) {
+    return `
       ${TM_TOKENS}
       #${panelId} {
         position: fixed; inset: 0; z-index: 2147483000; display: none;
@@ -4374,7 +4368,8 @@
         width: 28px; height: 28px; margin-right: -4px; padding: 0;
         border: 0; background: none; border-radius: var(--tm-r-ctl);
         cursor: pointer; color: var(--tm-text-3); font-family: inherit; font-size: 18px; line-height: 1;
-        transition: color var(--tm-dur) var(--tm-ease), background var(--tm-dur) var(--tm-ease);
+        transition: color var(--tm-dur) var(--tm-ease), background var(--tm-dur) var(--tm-ease),
+                    transform 100ms var(--tm-ease);
       }
       #${panelId} .tm-batch-close:hover { color: #d93a3a; background: #fff1f0; }
       #${panelId} .tm-batch-formats { display: flex; align-items: center; gap: 8px; padding: 14px 18px 0; }
@@ -4400,6 +4395,7 @@
       #${panelId} .tm-batch-count {
         margin-left: auto; color: var(--tm-text-3); font-variant-numeric: tabular-nums;
       }
+      #${panelId} .tm-batch-count.is-over { color: #d93a3a; font-weight: 600; }
       /* 清单改成「表头 + 8 列网格」（2026-11-03 用户要求）：
          销方公司 / 开票客户 / 税号 / 金额 / 状态 / 创建人+时间 / 来源。
          列宽写死的是「内容定长」的那几列（销方简称、税号、金额、状态、时间、来源），
@@ -4409,7 +4405,7 @@
         --tm-batch-grid: 20px 96px minmax(0, 1fr) 152px 96px 92px 128px 78px;
         margin: 0 18px 12px; border: 1px solid var(--tm-line);
         border-radius: var(--tm-r-card);
-        overflow: auto; max-height: 44vh; min-height: 60px;
+        overflow: auto; max-height: 44vh; min-height: 60px; overscroll-behavior: contain;
       }
       #${panelId} .tm-batch-thead,
       #${panelId} .tm-batch-item {
@@ -4444,6 +4440,10 @@
          40 张清单里勾到哪张全靠眼睛记。现在整行可点 + 选中整行铺淡蓝。 */
       #${panelId} .tm-batch-item.is-checked { background: #e8f1ff; }
       #${panelId} .tm-batch-item.is-checked:hover { background: #dbe9ff; }
+      /* 按下的即时反馈（§1 响应）：指针按下那一下就有回应，不等 click 完成；
+         放在勾选态之后，选中行按下也能看得出「按到了」 */
+      #${panelId} .tm-batch-item:active { background: #f1f4f8; }
+      #${panelId} .tm-batch-item.is-checked:active { background: #d6e6ff; }
       #${panelId} .tm-batch-item.is-checked .tm-batch-item-name-text { color: var(--tm-blue-dark); }
       #${panelId} .tm-batch-item input { margin: 0; }
       /* 通用单元格：一律单行省略，全量文本塞 title */
@@ -4496,8 +4496,14 @@
       /* 明细缺单位 / 缺数量：和表格里金额格那行同一口径，标红 */
       #${panelId} .tm-batch-item-qty.is-incomplete { color: #d93a3a; }
       #${panelId} .tm-batch-foot {
-        display: flex; justify-content: flex-end; gap: 8px;
+        display: flex; align-items: center; justify-content: flex-end; gap: 8px;
         padding: 12px 18px; border-top: 1px solid var(--tm-line);
+      }
+      /* 页脚左侧说明（批量预览用来提示上限 / 生成后怎么用；批量下载没这行也不影响布局） */
+      #${panelId} .tm-batch-hint {
+        margin-right: auto; min-width: 0;
+        font-size: var(--tm-fs-xs); color: var(--tm-text-3);
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
       }
       #${panelId} .tm-batch-btn {
         height: 32px; padding: 0 16px; border-radius: var(--tm-r-ctl);
@@ -4513,7 +4519,11 @@
       #${panelId} .tm-batch-btn.primary:hover {
         background: var(--tm-blue-dark); border-color: var(--tm-blue-dark); color: #fff;
       }
-      #${panelId} .tm-batch-btn:disabled { cursor: not-allowed; }
+      #${panelId} .tm-batch-btn:disabled { opacity: .5; cursor: not-allowed; }
+      /* 禁用态不该再回应悬停 / 按下：不能点的按钮还会变色、回弹，反馈和事实就不符了 */
+      #${panelId} .tm-batch-btn:disabled:hover { border-color: var(--tm-line-2); color: var(--tm-text-1); }
+      #${panelId} .tm-batch-btn.primary:disabled:hover { background: var(--tm-blue); border-color: var(--tm-blue); color: #fff; }
+      #${panelId} .tm-batch-btn:disabled:active { transform: none; }
       /* 「打包为 ZIP」勾选框：跟格式按钮同一行，靠右停靠 */
       #${panelId} .tm-batch-zip {
         display: inline-flex; align-items: center; gap: 6px;
@@ -4526,14 +4536,37 @@
       #${panelId} .tm-batch-zip input:disabled { cursor: not-allowed; }
 
       /* 按下反馈 + 键盘焦点（§1 / §14）：以前只有 hover，按下那一下没有任何回应 */
-      #${panelId} button:active { transform: scale(.97); }
+      #${panelId} button:active:not(:disabled) { transform: scale(.97); }
+      #${panelId} input[type="checkbox"]:focus-visible {
+        outline: 2px solid var(--tm-blue); outline-offset: 2px;
+      }
+      #${panelId} .tm-batch-box:focus { outline: none; }
       #${panelId} button:focus-visible {
         outline: 2px solid var(--tm-blue); outline-offset: 2px;
       }
       @media (prefers-reduced-motion: reduce) {
-        #${panelId} button:active { transform: none; }
+        #${panelId} button:active:not(:disabled) { transform: none; }
       }
     `;
+  }
+
+  function ensureBatchPanel() {
+    const panelId = DOWNLOAD_MENU_ID + "-batch";
+    let panel = document.getElementById(panelId);
+
+    // 新旧两版并存时，同名面板可能是旧版建的（结构、样式都对不上），校验后重建
+    // build 4 = 多一个「打包为 ZIP」勾选框（2026-11-12），build 3 = 8 列网格 + 表头（2026-11-03）
+    if (panel && panel.dataset.tmBuild !== "4") {
+      panel.remove();
+      const oldStyle = document.getElementById(panelId + "-style");
+      if (oldStyle) oldStyle.remove();
+      panel = null;
+    }
+    if (panel) return panel;
+
+    const style = document.createElement("style");
+    style.id = panelId + "-style";
+    style.textContent = buildBatchPanelCss(panelId);
     document.head.appendChild(style);
 
     panel = document.createElement("div");
@@ -4639,10 +4672,7 @@
       allBox.checked = checked > 0 && checked === boxes.length;
       allBox.indeterminate = checked > 0 && checked < boxes.length;
 
-      const disabled = checked === 0;
-      start.disabled = disabled;
-      start.style.opacity = disabled ? ".5" : "1";
-      start.style.cursor = disabled ? "not-allowed" : "pointer";
+      start.disabled = checked === 0;
     };
 
     allBox.addEventListener("change", () => {
@@ -4763,6 +4793,149 @@
     return head;
   }
 
+  /* 清单的分组色条 / 同名「×N」角标：直接拿表格这一屏的客户 key 走同一个分配函数
+     （paintDuplicateCustomers 用的也是它，同样的 key、同样的排序），
+     算出来必然和列表里一致。清单里是蓝的，回到列表里也是蓝的。 */
+  function resolveBatchColorMarks(items, colorKeyOf) {
+    const colorTableRoot = observedTableRoot || document.querySelector(TABLE_SELECTOR);
+    const colorCustomerIdx = colorTableRoot
+      ? getHeaderIndexMap(colorTableRoot).get("开票客户")
+      : undefined;
+    const screenKeys =
+      colorTableRoot && colorCustomerIdx !== undefined
+        ? getBodyRows(colorTableRoot).map((tr) =>
+            readCustomerKey(tr.children[colorCustomerIdx])
+          )
+        : [];
+    return buildCustomerColorMarks(
+      screenKeys.length ? screenKeys : items.map(colorKeyOf)
+    );
+  }
+
+  /* 清单的一行 —— 批量下载与批量预览共用同一个构建器（同一套 7 列、同一套组件）：
+     销方公司 / 开票客户（+×N 角标）/ 税号 / 金额（+数量×单价小字）/ 状态 / 创建人·时间 / 来源。
+     两个清单里看到的是同一套条目，不再像两个不相干的东西。 */
+  function buildBatchPanelRow(item, colorMarks, colorKeyOf) {
+    /* 行必须是 div 不能是 label（2026-12-13 修）：行里装着 checkbox，
+       用 label 会有两条勾选路径同时生效 —— label 的原生激活行为 + 下面
+       list 上那个整行点击委托，一次点击勾上又被翻回去，实测怎么点都选不中。
+       现在整行点击只走 JS 一条路，语义也更明确。 */
+    const row = document.createElement("div");
+    row.className = "tm-batch-item";
+    // 明细后到（refreshRowHint）时要按申请单号回填数量小字
+    row.dataset.applyCode = item.applyCode;
+
+    // 显示的是替换后的客户名（和页面上看到的一致），但配色按「原名 + 税号」算，
+    // 替换只是换个叫法，同一家还是同一家，得和列表里一个色
+    const customer = safeReplaceText(item.customer || "");
+    const fallback = item.seller || item.applyNo || item.applyCode;
+    const shown = customer || fallback;
+
+    const mark = colorMarks.get(colorKeyOf(item));
+    if (mark) row.style.setProperty("--tm-group-color", mark.color);
+
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = item.applyCode;
+    // 2026-11-03 用户要求：打开清单默认一张都不勾，要下哪张自己点
+    box.checked = false;
+
+    /* ① 销方公司 */
+    const seller = document.createElement("span");
+    seller.className = "tm-batch-c tm-batch-item-seller";
+    seller.textContent = safeReplaceText(item.seller || "");
+    seller.title = item.seller || "";
+
+    /* ② 开票客户（名字 + 「×N」同名角标） */
+    const name = document.createElement("span");
+    name.className = "tm-batch-c tm-batch-item-name";
+
+    const nameText = document.createElement("b");
+    nameText.className = "tm-batch-item-name-text";
+    nameText.textContent = shown;
+    nameText.title = customer || item.customer || "";
+    name.appendChild(nameText);
+
+    /* 「×N」同名角标（2026-10-28 用户要求）：这张清单里有几张是同一家客户。
+       数据来源和表格客户格右上角那个 ×N 完全同一套（buildCustomerColorMarks
+       只收出现 ≥2 次的组，颜色也是同一个色号），所以在列表和清单里对得上。 */
+    if (mark) {
+      const dup = document.createElement("em");
+      dup.className = "tm-batch-item-dup";
+      dup.textContent = "×" + mark.count;
+      dup.style.background = mark.color;
+      dup.title = `这一批里有 ${mark.count} 张是同一家客户`;
+      name.appendChild(dup);
+    }
+
+    /* ③ 税号 */
+    const code = document.createElement("span");
+    code.className = "tm-batch-c tm-batch-item-code";
+    code.textContent = item.customerCode || "";
+    code.title = item.customerCode || "";
+
+    /* ④ 金额块：上行金额，下行「数量 × 单价」（与列表里金额格下面那行小字一致） */
+    const amount = document.createElement("span");
+    amount.className = "tm-batch-item-amount";
+
+    const money = document.createElement("span");
+    money.className = "tm-batch-item-money";
+    money.textContent = item.amount;
+
+    const qty = document.createElement("span");
+    qty.className =
+      "tm-batch-item-qty" + (item.qtyIncomplete ? " is-incomplete" : "");
+    qty.textContent = item.qtyText || "";
+
+    amount.append(money, qty);
+
+    /* ⑤ 状态（表格里那一格已经过文案替换，显示的就是这里读到的文本） */
+    const status = document.createElement("span");
+    status.className = "tm-batch-c tm-batch-item-status";
+    status.textContent = item.status || "";
+    status.title = item.status || "";
+
+    /* ⑥ 创建人 + 时间：上行姓名、下行时间 */
+    const creator = document.createElement("span");
+    creator.className = "tm-batch-c tm-batch-item-creator";
+
+    const creatorName = document.createElement("b");
+    creatorName.textContent = item.creator || "";
+
+    const creatorTime = document.createElement("i");
+    creatorTime.textContent = item.creatorTime || "";
+
+    creator.append(creatorName, creatorTime);
+    creator.title = [item.creator, item.creatorTime]
+      .filter(Boolean)
+      .join(" ");
+
+    /* ⑦ 来源 */
+    const source = document.createElement("span");
+    source.className = "tm-batch-c tm-batch-item-source";
+    source.textContent = item.source || "";
+    source.title = item.source || "";
+
+    /* 整行的悬停提示：列宽有限，长名字 / 长状态在格子里都会省略，
+       全量（含清单里没有单独占列的申请单号）放这儿，鼠标停一下就全能看全。 */
+    row.title = [
+      item.seller,
+      customer || item.customer,
+      item.customerCode,
+      item.amount,
+      item.qtyText,
+      item.status,
+      [item.creator, item.creatorTime].filter(Boolean).join(" "),
+      item.source,
+      item.applyNo || item.applyCode,
+    ]
+      .filter(Boolean)
+      .join(" ｜ ");
+
+    row.append(box, seller, name, code, amount, status, creator, source);
+    return row;
+  }
+
   function openBatchPanel() {
     const items = collectInvoiceRows();
     if (!items.length) {
@@ -4778,147 +4951,13 @@
     list.textContent = "";
     list.appendChild(buildBatchHeadRow());
 
-    // 同一家客户在清单里用同一个色条，而且要求和列表里「一模一样」。
-    // 只靠哈希还差一步：撞色时要顺延一格，顺延结果取决于「这一屏有哪几个重复组」，
-    // 表格按 50 行算、清单只有 44 张（没下下载链接的行不在清单里），
-    // 两边的组集合不同就会把顺延结果算歪 —— 2026-10-27 实测 7 组里有 2 组错开。
-    // 所以这里不自己算：直接拿表格这一屏的客户 key 走同一个分配函数
-    // （paintDuplicateCustomers 用的也是它，同样的 key、同样的排序），
-    // 算出来必然和列表里一致。清单里是蓝的，回到列表里也是蓝的。
+    // 同一家客户在清单里用同一个色条，而且要求和列表里「一模一样」：
+    // 不自己按清单取号（撞色顺延会因组集合不同而错开），直接拿表格这一屏的 key 走同一函数
     const colorKeyOf = (item) => customerColorKey(item.customer, item.customerCode);
-    const colorTableRoot = observedTableRoot || document.querySelector(TABLE_SELECTOR);
-    const colorCustomerIdx = colorTableRoot
-      ? getHeaderIndexMap(colorTableRoot).get("开票客户")
-      : undefined;
-    const screenKeys =
-      colorTableRoot && colorCustomerIdx !== undefined
-        ? getBodyRows(colorTableRoot).map((tr) =>
-            readCustomerKey(tr.children[colorCustomerIdx])
-          )
-        : [];
-    const colorMarks = buildCustomerColorMarks(
-      screenKeys.length ? screenKeys : items.map(colorKeyOf)
-    );
+    const colorMarks = resolveBatchColorMarks(items, colorKeyOf);
 
     items.forEach((item) => {
-      /* 行必须是 div 不能是 label（2026-12-13 修）：行里装着 checkbox，
-         用 label 会有两条勾选路径同时生效 —— label 的原生激活行为 + 下面
-         list 上那个整行点击委托，一次点击勾上又被翻回去，实测怎么点都选不中。
-         现在整行点击只走 JS 一条路，语义也更明确。 */
-      const row = document.createElement("div");
-      row.className = "tm-batch-item";
-      // 明细后到（refreshRowHint）时要按申请单号回填数量小字
-      row.dataset.applyCode = item.applyCode;
-
-      // 显示的是替换后的客户名（和页面上看到的一致），但配色按「原名 + 税号」算，
-      // 替换只是换个叫法，同一家还是同一家，得和列表里一个色
-      const customer = safeReplaceText(item.customer || "");
-      const fallback = item.seller || item.applyNo || item.applyCode;
-      const shown = customer || fallback;
-
-      const mark = colorMarks.get(colorKeyOf(item));
-      if (mark) row.style.setProperty("--tm-group-color", mark.color);
-
-      const box = document.createElement("input");
-      box.type = "checkbox";
-      box.value = item.applyCode;
-      // 2026-11-03 用户要求：打开清单默认一张都不勾，要下哪张自己点
-      box.checked = false;
-
-      /* ① 销方公司 */
-      const seller = document.createElement("span");
-      seller.className = "tm-batch-c tm-batch-item-seller";
-      seller.textContent = safeReplaceText(item.seller || "");
-      seller.title = item.seller || "";
-
-      /* ② 开票客户（名字 + 「×N」同名角标） */
-      const name = document.createElement("span");
-      name.className = "tm-batch-c tm-batch-item-name";
-
-      const nameText = document.createElement("b");
-      nameText.className = "tm-batch-item-name-text";
-      nameText.textContent = shown;
-      nameText.title = customer || item.customer || "";
-      name.appendChild(nameText);
-
-      /* 「×N」同名角标（2026-10-28 用户要求）：这张清单里有几张是同一家客户。
-         数据来源和表格客户格右上角那个 ×N 完全同一套（buildCustomerColorMarks
-         只收出现 ≥2 次的组，颜色也是同一个色号），所以在列表和清单里对得上。 */
-      if (mark) {
-        const dup = document.createElement("em");
-        dup.className = "tm-batch-item-dup";
-        dup.textContent = "×" + mark.count;
-        dup.style.background = mark.color;
-        dup.title = `这一批里有 ${mark.count} 张是同一家客户`;
-        name.appendChild(dup);
-      }
-
-      /* ③ 税号 */
-      const code = document.createElement("span");
-      code.className = "tm-batch-c tm-batch-item-code";
-      code.textContent = item.customerCode || "";
-      code.title = item.customerCode || "";
-
-      /* ④ 金额块：上行金额，下行「数量 × 单价」（与列表里金额格下面那行小字一致） */
-      const amount = document.createElement("span");
-      amount.className = "tm-batch-item-amount";
-
-      const money = document.createElement("span");
-      money.className = "tm-batch-item-money";
-      money.textContent = item.amount;
-
-      const qty = document.createElement("span");
-      qty.className =
-        "tm-batch-item-qty" + (item.qtyIncomplete ? " is-incomplete" : "");
-      qty.textContent = item.qtyText || "";
-
-      amount.append(money, qty);
-
-      /* ⑤ 状态（表格里那一格已经过文案替换，显示的就是这里读到的文本） */
-      const status = document.createElement("span");
-      status.className = "tm-batch-c tm-batch-item-status";
-      status.textContent = item.status || "";
-      status.title = item.status || "";
-
-      /* ⑥ 创建人 + 时间：上行姓名、下行时间 */
-      const creator = document.createElement("span");
-      creator.className = "tm-batch-c tm-batch-item-creator";
-
-      const creatorName = document.createElement("b");
-      creatorName.textContent = item.creator || "";
-
-      const creatorTime = document.createElement("i");
-      creatorTime.textContent = item.creatorTime || "";
-
-      creator.append(creatorName, creatorTime);
-      creator.title = [item.creator, item.creatorTime]
-        .filter(Boolean)
-        .join(" ");
-
-      /* ⑦ 来源 */
-      const source = document.createElement("span");
-      source.className = "tm-batch-c tm-batch-item-source";
-      source.textContent = item.source || "";
-      source.title = item.source || "";
-
-      /* 整行的悬停提示：列宽有限，长名字 / 长状态在格子里都会省略，
-         全量（含清单里没有单独占列的申请单号）放这儿，鼠标停一下就全能看全。 */
-      row.title = [
-        item.seller,
-        customer || item.customer,
-        item.customerCode,
-        item.amount,
-        item.qtyText,
-        item.status,
-        [item.creator, item.creatorTime].filter(Boolean).join(" "),
-        item.source,
-        item.applyNo || item.applyCode,
-      ]
-        .filter(Boolean)
-        .join(" ｜ ");
-
-      row.append(box, seller, name, code, amount, status, creator, source);
-      list.appendChild(row);
+      list.appendChild(buildBatchPanelRow(item, colorMarks, colorKeyOf));
     });
 
     if (panel.tmShow) panel.tmShow();
@@ -4927,12 +4966,8 @@
     if (panel.tmSyncCount) panel.tmSyncCount();
   }
 
-  /* 明细是异步补的：面板开着的时候，那行数据后到了就把「数量 × 单价」补上去。
-     用遍历而不是属性选择器 —— 申请单号里带特殊字符时选择器容易出岔子。 */
-  function syncBatchRowQty(applyCode) {
-    if (!applyCode) return;
-
-    const panel = document.getElementById(DOWNLOAD_MENU_ID + "-batch");
+  function syncPanelRowQty(panelId, applyCode) {
+    const panel = document.getElementById(panelId);
     if (!panel || panel.style.display === "none") return;
 
     let target = null;
@@ -4950,6 +4985,13 @@
     const text = getRowQtyText(applyCode);
     if (node.textContent !== text) node.textContent = text;
     node.classList.toggle("is-incomplete", isRowQtyIncomplete(applyCode));
+  }
+
+  /* 明细是异步补的：批量下载面板、批量预览选票清单开着时，哪行数据后到了就回填哪行 */
+  function syncBatchRowQty(applyCode) {
+    if (!applyCode) return;
+    syncPanelRowQty(DOWNLOAD_MENU_ID + "-batch", applyCode);
+    syncPanelRowQty(PREVIEW_PICK_PANEL_ID, applyCode);
   }
 
   /********** 悬浮提示：让人知道能点、也能右键 **********/
@@ -9710,18 +9752,6 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
   const PREVIEW_BATCH_BG = "#f3f4f6";
   const PREVIEW_PICK_PANEL_ID = PREVIEW_MODAL_ID + "-pick";
 
-  /* 兜底：清单接口（collectInvoiceRows）认不出任何行时，直接取本页有申请单号的行 */
-  function collectAllInvoiceCodes() {
-    const tableRoot = observedTableRoot || document.querySelector(TABLE_SELECTOR);
-    if (!tableRoot) return [];
-    const codes = [];
-    getBodyRows(tableRoot).forEach((tr) => {
-      const code = getRowApplyCode(tr);
-      if (code && !codes.includes(code)) codes.push(code);
-    });
-    return codes;
-  }
-
   function buildBatchPreviewFileName(count) {
     const d = new Date();
     const pad = (n) => String(n).padStart(2, "0");
@@ -9793,237 +9823,145 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     if (body) body.scrollTop = 0;
   }
 
-  /* 选票清单面板（和批量下载面板同款视觉；清单只给勾选 + 客户名/金额/申请单号/状态） */
+  /* 选票清单面板（2026-12-25 改版：直接复用批量下载面板那套外观与行组件 ——
+     同一套 .tm-batch-* 样式、同 7 列、同入场/退场动效（§4 材质呈现、§3 可打断、§14 减动效），
+     只把标题、上限校验和主按钮换成「批量预览」的）。
+     未开出票的行也能进来（collectInvoiceRows 的 includeNonIssued），状态列照实显示
+     「待提交审批 / 开票中 / 作废 / 已退票…」。 */
   function ensurePreviewPickPanel() {
     let panel = document.getElementById(PREVIEW_PICK_PANEL_ID);
-    if (panel && panel.dataset.tmBuild === "1") return panel;
+    // build 2（2026-12-25）：外观并入批量下载面板那套 .tm-batch-*（build 1 的 .tm-pk-* 旧面板作废）
+    if (panel && panel.dataset.tmBuild === "2") return panel;
     if (panel) panel.remove();
     const oldStyle = document.getElementById(PREVIEW_PICK_PANEL_ID + "-style");
     if (oldStyle) oldStyle.remove();
 
     const style = document.createElement("style");
     style.id = PREVIEW_PICK_PANEL_ID + "-style";
-    style.textContent = `
-      ${TM_TOKENS}
-      #${PREVIEW_PICK_PANEL_ID} {
-        position: fixed; inset: 0; z-index: 2147483490;
-        display: none; align-items: center; justify-content: center;
-        padding: 18px; background: rgba(15, 23, 42, .5);
-        font: var(--tm-fs-md)/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-        color: var(--tm-text-1);
-      }
-      #${PREVIEW_PICK_PANEL_ID}.is-shown { display: flex; }
-      #${PREVIEW_PICK_PANEL_ID} * { box-sizing: border-box; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-box {
-        width: min(840px, 96vw); max-height: 86vh;
-        display: flex; flex-direction: column; overflow: hidden;
-        background: #fff; border-radius: var(--tm-r-panel);
-        box-shadow: var(--tm-shadow-panel);
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-head {
-        display: flex; align-items: baseline; gap: 10px;
-        padding: 13px 18px; border-bottom: 1px solid var(--tm-line);
-        font-size: var(--tm-fs-lg); font-weight: 600; letter-spacing: -.01em;
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-sub {
-        flex: 1 1 auto; min-width: 0; font-style: normal; font-weight: 400;
-        font-size: var(--tm-fs-xs); color: var(--tm-text-3);
-        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-close {
-        flex: 0 0 auto; width: 28px; height: 28px; margin-right: -4px; padding: 0;
-        border: 0; border-radius: var(--tm-r-ctl); background: none;
-        color: var(--tm-text-3); font-size: 19px; line-height: 1; cursor: pointer;
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-close:hover { color: #d93a3a; background: #fff1f0; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-bar {
-        display: flex; align-items: center; gap: 8px;
-        padding: 10px 18px 8px; font-size: var(--tm-fs-sm); color: var(--tm-text-2);
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-bar label {
-        display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none;
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-count {
-        margin-left: auto; color: var(--tm-text-3); font-variant-numeric: tabular-nums;
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-count.is-over { color: #d93a3a; font-weight: 600; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-list {
-        margin: 0 18px 12px; border: 1px solid var(--tm-line);
-        border-radius: var(--tm-r-card); overflow: auto; max-height: 52vh; min-height: 60px;
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-thead,
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item {
-        display: grid; grid-template-columns: 20px minmax(0, 1fr) 130px 138px 80px;
-        align-items: center; column-gap: 10px;
-        padding-left: 12px; padding-right: 12px;
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-thead {
-        position: sticky; top: 0; z-index: 1; height: 32px;
-        background: #fafbfc; border-bottom: 1px solid var(--tm-line-2);
-        color: var(--tm-text-3); font-size: var(--tm-fs-sm);
-        box-shadow: 0 6px 8px -6px rgba(15, 23, 42, .18);
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-thead span,
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item > span {
-        min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-thead span:nth-child(3),
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-thead span:nth-child(5),
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-amount,
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-status { text-align: right; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item {
-        min-height: 38px; padding-top: 7px; padding-bottom: 7px; cursor: pointer;
-        border-bottom: 1px solid var(--tm-line);
-        transition: background var(--tm-dur) var(--tm-ease);
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item:last-child { border-bottom: none; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item:hover { background: #fafbfc; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item.is-checked { background: #e8f1ff; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item.is-checked:hover { background: #dbe9ff; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item.is-checked .tm-pk-name { color: var(--tm-blue-dark); }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-item input { margin: 0; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-name { font-weight: 600; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-amount { color: var(--tm-text-2); font-variant-numeric: tabular-nums; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-code { color: var(--tm-text-3); font-size: var(--tm-fs-sm); font-variant-numeric: tabular-nums; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-status { color: var(--tm-text-2); font-size: var(--tm-fs-sm); }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-foot {
-        display: flex; align-items: center; gap: 10px;
-        padding: 10px 18px; border-top: 1px solid var(--tm-line);
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-hint {
-        min-width: 0; font-size: var(--tm-fs-xs); color: var(--tm-text-3);
-        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-actions { flex: 0 0 auto; display: flex; gap: 8px; margin-left: auto; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn {
-        height: 32px; padding: 0 14px; border: 1px solid var(--tm-line-2); border-radius: var(--tm-r-ctl);
-        background: #fff; color: var(--tm-text-1); font: inherit; font-size: var(--tm-fs-md); cursor: pointer;
-        transition: border-color var(--tm-dur) var(--tm-ease), color var(--tm-dur) var(--tm-ease),
-                    background var(--tm-dur) var(--tm-ease);
-      }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn:hover { border-color: var(--tm-blue); color: var(--tm-blue); }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn.primary { background: var(--tm-blue); border-color: var(--tm-blue); color: #fff; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn.primary:hover { background: var(--tm-blue-dark); border-color: var(--tm-blue-dark); color: #fff; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn:disabled { opacity: .5; cursor: not-allowed; }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn:disabled:hover { border-color: var(--tm-line-2); color: var(--tm-text-1); }
-      #${PREVIEW_PICK_PANEL_ID} .tm-pk-btn.primary:disabled:hover { background: var(--tm-blue); border-color: var(--tm-blue); color: #fff; }
-    `;
+    style.textContent = buildBatchPanelCss(PREVIEW_PICK_PANEL_ID);
     document.head.appendChild(style);
 
     panel = document.createElement("div");
     panel.id = PREVIEW_PICK_PANEL_ID;
-    panel.dataset.tmBuild = "1";
+    panel.dataset.tmBuild = "2";
     panel.setAttribute("role", "dialog");
     panel.setAttribute("aria-modal", "true");
     panel.setAttribute("aria-label", "选择要批量预览的发票");
 
     const box = document.createElement("div");
-    box.className = "tm-pk-box";
+    box.className = "tm-batch-box";
+    box.tabIndex = -1;
 
     const head = document.createElement("div");
-    head.className = "tm-pk-head";
+    head.className = "tm-batch-head";
     const title = document.createElement("span");
-    title.className = "tm-pk-title";
+    title.className = "tm-batch-title";
     title.textContent = "批量预览";
-    const sub = document.createElement("em");
-    sub.className = "tm-pk-sub";
-    sub.textContent = "勾选要生成票面的发票，拼成一张长图后一键复制";
-    const closeBtn = document.createElement("button");
-    closeBtn.type = "button";
-    closeBtn.className = "tm-pk-close";
-    closeBtn.textContent = "×";
-    closeBtn.title = "关闭";
-    closeBtn.setAttribute("aria-label", "关闭");
-    head.append(title, sub, closeBtn);
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "tm-batch-close";
+    close.textContent = "×";
+    close.title = "关闭";
+    close.setAttribute("aria-label", "关闭批量预览");
+    head.append(title, close);
 
-    const bar = document.createElement("div");
-    bar.className = "tm-pk-bar";
-    const allLabel = document.createElement("label");
+    const bar = document.createElement("label");
+    bar.className = "tm-batch-bar";
     const allBox = document.createElement("input");
     allBox.type = "checkbox";
-    allBox.className = "tm-pk-all";
-    const allText = document.createElement("span");
-    allText.textContent = "全选";
-    allLabel.append(allBox, allText);
+    allBox.className = "tm-batch-all";
+    const barText = document.createElement("span");
+    barText.textContent = "全选";
     const count = document.createElement("span");
-    count.className = "tm-pk-count";
-    bar.append(allLabel, count);
+    count.className = "tm-batch-count";
+    bar.append(allBox, barText, count);
 
     const list = document.createElement("div");
-    list.className = "tm-pk-list";
-    const thead = document.createElement("div");
-    thead.className = "tm-pk-thead";
-    ["", "开票客户", "金额", "申请单号", "状态"].forEach((label) => {
-      const cell = document.createElement("span");
-      cell.textContent = label;
-      thead.appendChild(cell);
-    });
-    list.appendChild(thead);
+    list.className = "tm-batch-list";
 
     const foot = document.createElement("div");
-    foot.className = "tm-pk-foot";
+    foot.className = "tm-batch-foot";
     const hint = document.createElement("span");
-    hint.className = "tm-pk-hint";
+    hint.className = "tm-batch-hint";
     hint.textContent =
       "最多一次 " + PREVIEW_BATCH_MAX + " 张；生成后点「复制长图」即可粘贴到聊天窗口";
-    const actions = document.createElement("div");
-    actions.className = "tm-pk-actions";
-    const cancelBtn = document.createElement("button");
-    cancelBtn.type = "button";
-    cancelBtn.className = "tm-pk-btn tm-pk-cancel";
-    cancelBtn.textContent = "取消";
-    const startBtn = document.createElement("button");
-    startBtn.type = "button";
-    startBtn.className = "tm-pk-btn tm-pk-start primary";
-    startBtn.textContent = "生成预览";
-    actions.append(cancelBtn, startBtn);
-    foot.append(hint, actions);
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "tm-batch-btn tm-batch-cancel";
+    cancel.textContent = "取消";
+    const start = document.createElement("button");
+    start.type = "button";
+    start.className = "tm-batch-btn tm-batch-start primary";
+    start.textContent = "生成预览";
+    foot.append(hint, cancel, start);
 
     box.append(head, bar, list, foot);
     panel.appendChild(box);
     document.body.appendChild(panel);
 
-    const hide = () => panel.classList.remove("is-shown");
-    panel.tmHide = hide;
-    panel.tmSync = () => {
-      const boxes = [...list.querySelectorAll(".tm-pk-item input")];
+    const syncCount = () => {
+      const boxes = [...list.querySelectorAll(".tm-batch-item input")];
       const checked = boxes.filter((input) => input.checked).length;
-      list.querySelectorAll(".tm-pk-item").forEach((row) => {
+
+      list.querySelectorAll(".tm-batch-item").forEach((row) => {
         const input = row.querySelector("input");
         row.classList.toggle("is-checked", !!(input && input.checked));
       });
+
       const over = checked > PREVIEW_BATCH_MAX;
       count.textContent = "已选 " + checked + "/" + PREVIEW_BATCH_MAX;
       count.classList.toggle("is-over", over);
       allBox.checked = checked > 0 && checked === boxes.length;
       allBox.indeterminate = checked > 0 && checked < boxes.length;
-      const disabled = checked === 0 || over;
-      startBtn.disabled = disabled;
-      startBtn.style.opacity = disabled ? ".5" : "1";
-      startBtn.style.cursor = disabled ? "not-allowed" : "pointer";
+      start.disabled = checked === 0 || over;
     };
 
     allBox.addEventListener("change", () => {
-      list.querySelectorAll(".tm-pk-item input").forEach((input) => {
+      list.querySelectorAll(".tm-batch-item input").forEach((input) => {
         input.checked = allBox.checked;
       });
-      panel.tmSync();
+      syncCount();
     });
-    list.addEventListener("change", () => panel.tmSync());
+
+    list.addEventListener("change", syncCount);
     list.addEventListener("click", (event) => {
       if (event.target?.closest?.("input")) return; // 点勾选框本身走原生 change
-      const row = event.target?.closest?.(".tm-pk-item");
+      const row = event.target?.closest?.(".tm-batch-item");
       if (!row) return;
+      /* 只有「这次点击落在用户正在拖的选区里」才放行（同批量下载面板） */
       const sel = window.getSelection && window.getSelection();
       if (sel && !sel.isCollapsed && sel.containsNode && sel.containsNode(row, true)) return;
       const input = row.querySelector('input[type="checkbox"]');
       if (!input) return;
       input.checked = !input.checked;
-      panel.tmSync();
+      syncCount();
     });
 
-    closeBtn.addEventListener("click", hide);
-    cancelBtn.addEventListener("click", hide);
+    /* 开 / 关和批量下载面板同一套节拍：淡入 + 轻微放大（§4 材质呈现），
+       退场只撤 is-shown，200ms 内再打开就 clearTimeout 接回去（§3 可打断）。 */
+    const hide = () => {
+      panel.classList.remove("is-shown");
+      clearTimeout(panel.__tmHideTimer);
+      panel.__tmHideTimer = setTimeout(() => {
+        panel.style.display = "none";
+      }, 200);
+    };
+    const show = () => {
+      clearTimeout(panel.__tmHideTimer);
+      panel.style.display = "block";
+      // 同一帧加 is-shown 不触发过渡，必须等下一帧
+      requestAnimationFrame(() => panel.classList.add("is-shown"));
+      // 打开时把焦点交给面板：键盘 Tab / Esc 都有落点，屏幕阅读器也能读出门面
+      try {
+        box.focus({ preventScroll: true });
+      } catch (error) {}
+    };
+    panel.tmShow = show;
+    panel.tmHide = hide;
+    panel.tmSync = syncCount;
+
+    close.addEventListener("click", hide);
+    cancel.addEventListener("click", hide);
     panel.addEventListener("mousedown", (event) => {
       if (event.target === panel) hide();
     });
@@ -10031,7 +9969,7 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       "keydown",
       (event) => {
         if (event.key !== "Escape" && event.key !== "Esc") return;
-        if (!panel.classList.contains("is-shown")) return;
+        if (panel.style.display === "none") return;
         event.preventDefault();
         event.stopPropagation();
         hide();
@@ -10039,8 +9977,8 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
       true
     );
 
-    startBtn.addEventListener("click", () => {
-      const codes = [...list.querySelectorAll(".tm-pk-item input")]
+    start.addEventListener("click", () => {
+      const codes = [...list.querySelectorAll(".tm-batch-item input")]
         .filter((input) => input.checked)
         .map((input) => input.value);
       if (!codes.length) return;
@@ -10051,65 +9989,31 @@ qrcode.stringToBytesFuncs["UTF-8"] = function(t) {
     return panel;
   }
 
+  /* 打开选票清单：列「这一页全部发票行」—— 未开出票的行也在里面（明细接口照样有数据）。
+     分组色条 / ×N 角标 / 7 列内容全部走 buildBatchPanelRow，和批量下载清单同一套。 */
   function openPreviewPickPanel() {
     if (previewBatchBusy) return;
-    const items = collectInvoiceRows();
+    const items = collectInvoiceRows({ includeNonIssued: true });
     if (!items.length) {
-      const codes = collectAllInvoiceCodes();
-      if (!codes.length) {
-        showDownloadTip("这一页没有可预览的发票行", false);
-        return;
-      }
-      runBatchInvoicePreview(codes.slice(0, PREVIEW_BATCH_MAX));
+      showDownloadTip("这一页没有可预览的发票行", false);
       return;
     }
 
     const panel = ensurePreviewPickPanel();
-    const list = panel.querySelector(".tm-pk-list");
-    list.querySelectorAll(".tm-pk-item").forEach((node) => node.remove());
-    const allBox = panel.querySelector(".tm-pk-all");
-    allBox.checked = false;
-    allBox.indeterminate = false;
-    const count = panel.querySelector(".tm-pk-count");
-    if (count) count.textContent = "已选 0/" + PREVIEW_BATCH_MAX;
+    const title = panel.querySelector(".tm-batch-title");
+    title.textContent = "批量预览（共 " + items.length + " 张）";
+    const list = panel.querySelector(".tm-batch-list");
+    list.textContent = "";
+    list.appendChild(buildBatchHeadRow());
 
+    const colorKeyOf = (item) => customerColorKey(item.customer, item.customerCode);
+    const colorMarks = resolveBatchColorMarks(items, colorKeyOf);
     items.forEach((item) => {
-      const row = document.createElement("div");
-      row.className = "tm-pk-item";
-      row.dataset.applyCode = item.applyCode;
-
-      const box = document.createElement("input");
-      box.type = "checkbox";
-      box.value = item.applyCode;
-
-      const name = document.createElement("span");
-      name.className = "tm-pk-name";
-      const customer = safeReplaceText(item.customer || "");
-      name.textContent = customer || item.seller || item.applyNo || item.applyCode;
-      name.title = [item.customer || item.seller || "", item.customerCode || ""]
-        .filter(Boolean)
-        .join(" / ");
-
-      const amount = document.createElement("span");
-      amount.className = "tm-pk-amount";
-      amount.textContent = item.amount || "";
-
-      const code = document.createElement("span");
-      code.className = "tm-pk-code";
-      code.textContent = item.applyNo || item.applyCode;
-      code.title = item.applyCode;
-
-      const status = document.createElement("span");
-      status.className = "tm-pk-status";
-      status.textContent = item.status || "";
-      status.title = item.status || "";
-
-      row.append(box, name, amount, code, status);
-      list.appendChild(row);
+      list.appendChild(buildBatchPanelRow(item, colorMarks, colorKeyOf));
     });
 
     panel.tmSync();
-    panel.classList.add("is-shown");
+    panel.tmShow();
     list.scrollTop = 0;
   }
 
