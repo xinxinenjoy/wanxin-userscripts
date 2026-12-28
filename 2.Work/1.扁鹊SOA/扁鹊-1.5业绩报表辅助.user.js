@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         扁鹊-1.5业绩报表辅助
 // @namespace    https://tampermonkey.net/
-// @version      1.1.7
-// @description  SOA报表辅助工具：一次性查询、导出多个表格，用于处理业绩、个检、加项。
+// @version      1.3.1
+// @description  SOA报表辅助工具：一次性查询、导出多个表格，用于处理业绩、个检、加项；另有结账统计模块（结账总金额 + 体检人数）。
 
 // @match        https://checkup-soa3.health-100.cn/*
 // @match        https://app-fly.health-100.cn/*
@@ -25,13 +25,19 @@
  * 扁鹊-1.5业绩报表辅助
  *
  * 功能说明：
- * - 当前支持：收入确认表、体检对账报表、客户加选项目报表。
+ * - 面板顶部为模块切换：「报表导出」（默认）与「结账统计」两个模块。
+ * - 报表导出当前支持：收入确认表、体检对账报表、客户加选项目报表。
  * - 报表可勾选批量查询，也可单独查询；勾选状态自动记忆，批量查询按顺序错开请求。
- * - 支持今天 / 本月 / 本季度 / 本年 / 自定义日期区间；体检对账报表支持超 1080 天自动分段。
+ * - 支持今天 / 本月 / 昨天 / 上月 / 本季度 / 本年 / 自定义日期区间；体检对账报表支持超 1080 天自动分段。
  * - 导出接口单独使用长超时；仍超时则自动把该时段对半拆分后继续导出，避免大数据量直接失败。
  * - 拆段导出的多个 xlsx 会在浏览器内合并成一份再下载（合并失败自动退回逐片下载，不丢数据）。
  * - 查询结果分别展示、独立导出；客户加选项目报表为异步生成，支持 15 秒检测、重新获取与查看下载中心状态。
  * - 支持 Fly 授权自动获取、失效刷新、网络重试，可与对账报表同时使用。
+ * - 结账统计模块：固定统计「当天」与「本月」，只查 X1（宝龙）与 X7（玫瑰园）两院；
+ *   金额取「结账付款统计表」的结账总金额（findCheckoutPaymentListSum-finance），
+ *   人数取「客户体检状况一览表」的查询总条数（queryCustomerCheckStateList）；
+ *   1.3.0 起每张卡片带两院汇总行、金额附万元换算，底部可一键复制微信群文案；
+ *   1.3.1 起复制文本按微信群汇报格式（日期收入 / 两院 / 当日合计 / 当月累计），查询时按钮带进度。
  */
 
 (() => {
@@ -74,8 +80,45 @@
       "https://gateway-fly.health-100.cn/api/sso/autoapp-sheet-serve/api/v1/biAdb/asynchronousExportAddItems",
 
     DOWNLOAD_LIST:
-      "https://gateway-fly.health-100.cn/api/sso/autoapp-sheet-serve/api/v1/downloadCenter/queryDownloadList?pageIndex=1&pageSize=10"
+      "https://gateway-fly.health-100.cn/api/sso/autoapp-sheet-serve/api/v1/downloadCenter/queryDownloadList?pageIndex=1&pageSize=10",
+
+    // 结账付款统计表：只取汇总（结账总金额 = data.totalAmount）
+    CHECKOUT_SUM:
+      "https://gateway-fly.health-100.cn/api/sso/autoapp-sheet-serve/api/v1/checkuporder/findCheckoutPaymentListSum-finance",
+
+    // 客户体检状况一览表：只取总条数（人数 = data.total）
+    CHECK_STATE_LIST:
+      "https://gateway-fly.health-100.cn/api/sso/autoapp-sheet-serve/api/v1/checkuporder/queryCustomerCheckStateList?pageIndex=1&pageSize=10"
   };
+
+  /*
+   * 结账统计固定只查这两家分院（红领巾 2026-12-28 指定），FC 长垣不查。
+   */
+  const LEDGER_BRANCHES = [
+    {
+      code: "X1",
+      name: "新乡宝龙分院",
+      shortName: "宝龙",
+      copyName: "宝龙店"
+    },
+    {
+      code: "X7",
+      name: "新乡玫瑰园分院",
+      shortName: "玫瑰园",
+      copyName: "玫瑰园"
+    }
+  ];
+
+  const LEDGER_PERIODS = [
+    {
+      key: "today",
+      label: "当天"
+    },
+    {
+      key: "month",
+      label: "本月"
+    }
+  ];
 
   const REPORT = {
     appCode:
@@ -219,6 +262,32 @@
     ).trim();
   }
 
+  function escapeHtmlText(value) {
+    return String(
+      value ?? ""
+    )
+      .replace(
+        /&/g,
+        "&amp;"
+      )
+      .replace(
+        /</g,
+        "&lt;"
+      )
+      .replace(
+        />/g,
+        "&gt;"
+      )
+      .replace(
+        /"/g,
+        "&quot;"
+      )
+      .replace(
+        /'/g,
+        "&#39;"
+      );
+  }
+
   function sleep(ms) {
     return new Promise(
       resolve =>
@@ -324,6 +393,99 @@
         0,
         4
       )}-01-01`
+    );
+  }
+
+  function getChinaMonthEnd() {
+    const [
+      year,
+      month
+    ] =
+      getChinaToday()
+        .split("-")
+        .map(Number);
+
+    // 下个月第 0 天 = 本月最后一天。
+    const lastDay =
+      new Date(
+        year,
+        month,
+        0
+      ).getDate();
+
+    return (
+      `${year}-${pad2(
+        month
+      )}-${pad2(
+        lastDay
+      )}`
+    );
+  }
+
+  function getChinaLastMonthRange() {
+    const [
+      year,
+      month
+    ] =
+      getChinaToday()
+        .split("-")
+        .map(Number);
+
+    const prevMonth =
+      month === 1
+        ? 12
+        : month - 1;
+
+    const prevYear =
+      month === 1
+        ? year - 1
+        : year;
+
+    const lastDay =
+      new Date(
+        prevYear,
+        prevMonth,
+        0
+      ).getDate();
+
+    return {
+      startDate:
+        `${prevYear}-${pad2(
+          prevMonth
+        )}-01`,
+
+      endDate:
+        `${prevYear}-${pad2(
+          prevMonth
+        )}-${pad2(
+          lastDay
+        )}`
+    };
+  }
+
+  function getChinaYesterday() {
+    const [
+      year,
+      month,
+      day
+    ] =
+      getChinaToday()
+        .split("-")
+        .map(Number);
+
+    const date =
+      new Date(
+        year,
+        month - 1,
+        day
+      );
+
+    date.setDate(
+      date.getDate() - 1
+    );
+
+    return formatLocalDate(
+      date
     );
   }
 
@@ -522,6 +684,29 @@
 
     return new Date(
       `${date}T${time}+08:00`
+    ).toISOString();
+  }
+
+  /*
+   * 客户体检状况一览表的结束时间是 23:59:59.999（页面默认口径），
+   * 单独给一个精确到毫秒的版本，避免自己拼字符串出错。
+   */
+  function chinaDateToIsoEndMs(
+    dateText
+  ) {
+    const date =
+      parseFlexibleDate(
+        dateText
+      );
+
+    if (!date) {
+      throw new Error(
+        `日期格式无效：${dateText}`
+      );
+    }
+
+    return new Date(
+      `${date}T23:59:59.999+08:00`
     ).toISOString();
   }
 
@@ -4418,6 +4603,286 @@
 
 
   // ============================================================
+  // 5.1 结账统计模块
+  //     结账付款统计表（结账总金额） + 客户体检状况一览表（总条数 = 人数）
+  // ============================================================
+
+  function toFiniteNumber(value) {
+    const number =
+      Number(value);
+
+    return Number.isFinite(
+      number
+    )
+      ? number
+      : 0;
+  }
+
+  /*
+   * 结账付款统计表的汇总接口。
+   * 实测口径（2026-12-28）：
+   * - 操作时间 = settleStartDate / settleEndDate（+08:00 的当天 00:00:00 ~ 23:59:59）
+   * - branchCode 传分院编码（X1 / X7）
+   * - 返回 data.totalAmount 即页面红框里的「结账总金额」，无数据时该字段不存在。
+   */
+  function buildCheckoutSumBody(
+    token,
+    branchCode,
+    startDate,
+    endDate
+  ) {
+    const dates =
+      validateDateRange(
+        startDate,
+        endDate
+      );
+
+    const {
+      userName,
+      uid
+    } =
+      getTokenUserInfo(
+        token
+      );
+
+    return {
+      branchCode,
+
+      checkupType:
+        [],
+
+      checkinStartDate:
+        null,
+
+      checkinEndDate:
+        null,
+
+      settleStartDate:
+        chinaDateToIso(
+          dates.startDate,
+          false
+        ),
+
+      settleEndDate:
+        chinaDateToIso(
+          dates.endDate,
+          true
+        ),
+
+      pageIndex:
+        1,
+
+      pageSize:
+        10,
+
+      userName,
+      uid,
+
+      menuName:
+        "结账付款统计表"
+    };
+  }
+
+  /*
+   * 客户体检状况一览表的列表接口。
+   * 我们只要 data.total（页脚「共 210 条」），所以 pageSize 固定 10 即可。
+   * 时间口径：体检日期 startDate 00:00:00.000 ~ endDate 23:59:59.999（+08:00）。
+   */
+  function buildCheckStateListBody(
+    branchCode,
+    startDate,
+    endDate
+  ) {
+    const dates =
+      validateDateRange(
+        startDate,
+        endDate
+      );
+
+    return {
+      branchCode,
+
+      gender:
+        "",
+
+      memberType:
+        "",
+
+      startDate:
+        chinaDateToIso(
+          dates.startDate,
+          false
+        ),
+
+      endDate:
+        chinaDateToIsoEndMs(
+          dates.endDate
+        ),
+
+      pageIndex:
+        1,
+
+      pageSize:
+        10
+    };
+  }
+
+  async function queryCheckoutSummary(
+    token,
+    body,
+    onRetry
+  ) {
+    const payload =
+      await requestJson(
+        API.CHECKOUT_SUM,
+        token,
+        body,
+        onRetry
+      );
+
+    validateApiSuccess(
+      payload,
+      "结账付款统计表"
+    );
+
+    return {
+      amount:
+        toFiniteNumber(
+          payload?.data
+            ?.totalAmount
+        )
+    };
+  }
+
+  async function queryCheckStateTotal(
+    token,
+    body,
+    onRetry
+  ) {
+    const payload =
+      await requestJson(
+        API.CHECK_STATE_LIST,
+        token,
+        body,
+        onRetry
+      );
+
+    validateApiSuccess(
+      payload,
+      "客户体检状况一览表"
+    );
+
+    return {
+      people:
+        toFiniteNumber(
+          payload?.data?.total
+        )
+    };
+  }
+
+  function getLedgerPeriodRanges() {
+    const today =
+      getChinaToday();
+
+    return {
+      today: {
+        startDate:
+          today,
+        endDate:
+          today
+      },
+      month: {
+        startDate:
+          getChinaMonthStart(),
+        endDate:
+          getChinaMonthEnd()
+      }
+    };
+  }
+
+  /*
+   * 顺序拉取 4 组数据：当天/本月 × X1/X7。
+   * 每组先取结账总金额、再取体检人数；两组接口都不改数据，顺序请求最稳。
+   */
+  async function fetchLedgerSnapshot(
+    token,
+    {
+      onProgress =
+        () => {},
+      onRetry =
+        () => {}
+    } = {}
+  ) {
+    const ranges =
+      getLedgerPeriodRanges();
+
+    const data = {
+      today: {},
+      month: {}
+    };
+
+    for (
+      const period
+      of LEDGER_PERIODS
+    ) {
+      const range =
+        ranges[period.key];
+
+      for (
+        const branch
+        of LEDGER_BRANCHES
+      ) {
+        onProgress(
+          period.label,
+          branch
+        );
+
+        const summary =
+          await queryCheckoutSummary(
+            token,
+            buildCheckoutSumBody(
+              token,
+              branch.code,
+              range.startDate,
+              range.endDate
+            ),
+            onRetry
+          );
+
+        const stateTotal =
+          await queryCheckStateTotal(
+            token,
+            buildCheckStateListBody(
+              branch.code,
+              range.startDate,
+              range.endDate
+            ),
+            onRetry
+          );
+
+        data[period.key][
+          branch.code
+        ] = {
+          amount:
+            summary.amount,
+
+          people:
+            stateTotal.people
+        };
+
+        await sleep(
+          120
+        );
+      }
+    }
+
+    return {
+      ranges,
+      data
+    };
+  }
+
+  // ============================================================
   // 6. 面板位置与拖动
   // ============================================================
 
@@ -4727,19 +5192,23 @@
         boxSizing:
           "border-box",
         border:
-          "1px solid #dbe3ee",
+          "1px solid rgba(15, 23, 42, .08)",
         borderRadius:
-          "12px",
+          "16px",
         background:
-          "#fff",
+          "rgba(255, 255, 255, .94)",
+        WebkitBackdropFilter:
+          "blur(24px) saturate(160%)",
+        backdropFilter:
+          "blur(24px) saturate(160%)",
         boxShadow:
-          "0 12px 34px rgba(31,55,88,.18)",
+          "0 24px 64px -16px rgba(15, 23, 42, .32), 0 2px 8px rgba(15, 23, 42, .06)",
         fontFamily:
-          "'Microsoft YaHei', 'PingFang SC', Arial, sans-serif",
+          "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui, sans-serif",
         fontSize:
           "13px",
         color:
-          "#253247",
+          "#1b2433",
         overflow:
           "hidden"
       }
@@ -4748,24 +5217,12 @@
     panel.innerHTML = `
       <div
         id="__fly_report_drag_handle_v031"
-        style="
-          display:flex;
-          align-items:center;
-          justify-content:space-between;
-          gap:12px;
-          padding:13px 15px;
-          border-bottom:1px solid #e6edf5;
-          background:linear-gradient(180deg,#f8fbff 0%,#f3f8fe 100%);
-        "
+        class="__fr_head"
       >
-        <div style="display:flex;align-items:center;min-width:0;gap:10px;">
-          <div style="
-            width:34px;height:34px;flex:0 0 34px;
-            display:flex;align-items:center;justify-content:center;
-            border-radius:9px;background:#e8f2ff;color:#1677ff;
-          ">
+        <div class="__fr_head_left">
+          <div class="__fr_logo" aria-hidden="true">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none"
-              xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              xmlns="http://www.w3.org/2000/svg">
               <path d="M5 3.75h10.2L19 7.55v12.7H5V3.75Z"
                 stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
               <path d="M15 3.9V8h3.9"
@@ -4775,32 +5232,12 @@
             </svg>
           </div>
 
-          <div style="min-width:0;">
-            <div style="display:flex;align-items:center;gap:7px;">
-              <strong style="
-                color:#1e2d40;
-                font-size:16px;
-                line-height:1.2;
-                font-weight:700;
-              ">报表工具</strong>
-
-              <span style="
-                padding:1px 6px;
-                border-radius:8px;
-                background:#eaf1fa;
-                color:#74859b;
-                font-size:10px;
-                line-height:16px;
-                font-weight:700;
-              ">v1.1.6</span>
+          <div class="__fr_head_text">
+            <div class="__fr_head_title_row">
+              <strong class="__fr_head_title">报表工具</strong>
+              <span class="__fr_head_ver">v1.3.1</span>
             </div>
-
-            <div style="
-              margin-top:3px;
-              color:#8291a5;
-              font-size:10px;
-              line-height:1.2;
-            ">批量查询 · 单独查询 · 分别下载</div>
+            <div class="__fr_head_sub">报表导出 · 结账统计</div>
           </div>
         </div>
 
@@ -4808,74 +5245,59 @@
           id="__fly_report_close_v031"
           type="button"
           title="关闭报表面板"
-          style="
-            width:28px;height:28px;flex:0 0 28px;
-            display:flex;align-items:center;justify-content:center;
-            border:0;border-radius:7px;background:#edf2f7;color:#738196;
-            font-size:16px;line-height:1;cursor:pointer;
-          "
+          aria-label="关闭报表面板"
+          class="__fr_close"
         >×</button>
       </div>
 
-      <div style="padding:13px 15px 14px;background:#fff;">
-        <div style="
-          display:flex;
-          align-items:center;
-          justify-content:space-between;
-          margin-bottom:7px;
-        ">
-          <strong style="
-            color:#56667b;
-            font-size:11px;
-            font-weight:700;
-          ">常用区间</strong>
-
-          <span style="
-            color:#9aa7b8;
-            font-size:10px;
-          ">所有报表共用同一日期</span>
+      <div class="__fr_body">
+        <div
+          id="__fly_report_module_switch_v120"
+          class="__fr_module"
+          role="tablist"
+          aria-label="功能模块"
+        >
+          <span class="__fr_module_thumb" aria-hidden="true"></span>
+          <button
+            type="button"
+            class="__fr_module_btn is-active"
+            data-module="export"
+            role="tab"
+            aria-selected="true"
+          >报表导出</button>
+          <button
+            type="button"
+            class="__fr_module_btn"
+            data-module="ledger"
+            role="tab"
+            aria-selected="false"
+          >结账统计</button>
         </div>
 
-        <div style="
-          display:grid;
-          grid-template-columns:repeat(4,1fr);
-          gap:7px;
-        ">
-          <button type="button" data-preset-range="today" class="__fly_report_preset_btn_v031">今天</button>
-          <button type="button" data-preset-range="month" class="__fly_report_preset_btn_v031">本月</button>
-          <button type="button" data-preset-range="quarter" class="__fly_report_preset_btn_v031">本季度</button>
-          <button type="button" data-preset-range="year" class="__fly_report_preset_btn_v031">本年</button>
-        </div>
+        <div id="__fly_report_view_export_v120" class="__fr_view">
+          <div class="__fr_section_head">
+            <strong class="__fr_section_title">常用区间</strong>
+            <span class="__fr_section_hint">所有报表共用同一日期</span>
+          </div>
 
-        <div style="margin-top:12px;">
-          <div style="
-            display:flex;
-            align-items:center;
-            justify-content:space-between;
-            margin-bottom:7px;
-          ">
-            <strong style="
-              color:#56667b;
-              font-size:11px;
-              font-weight:700;
-            ">日期范围</strong>
+          <div class="__fr_preset_grid">
+            <button type="button" data-preset-range="today" class="__fly_report_preset_btn_v031">今天</button>
+            <button type="button" data-preset-range="month" class="__fly_report_preset_btn_v031">本月</button>
+            <button type="button" data-preset-range="yesterday" class="__fly_report_preset_btn_v031">昨天</button>
+            <button type="button" data-preset-range="lastMonth" class="__fly_report_preset_btn_v031">上月</button>
+            <button type="button" data-preset-range="quarter" class="__fly_report_preset_btn_v031">本季度</button>
+            <button type="button" data-preset-range="year" class="__fly_report_preset_btn_v031">本年</button>
+          </div>
 
+          <div class="__fr_section_head __fr_section_head_gap">
+            <strong class="__fr_section_title">日期范围</strong>
             <span
               id="__fly_report_custom_hint_v031"
-              style="
-                display:none;
-                color:#7d8ca0;
-                font-size:10px;
-              "
+              class="__fr_custom_hint"
             >自定义区间</span>
           </div>
 
-          <div style="
-            display:grid;
-            grid-template-columns:1fr auto 1fr;
-            gap:8px;
-            align-items:center;
-          ">
+          <div class="__fr_date_grid">
             <input
               id="__fly_report_start_v031"
               type="text"
@@ -4885,13 +5307,7 @@
               title="开始日期"
               class="__fly_report_date_input_v031"
             >
-
-            <span style="
-              color:#95a2b3;
-              font-size:12px;
-              font-weight:500;
-            ">至</span>
-
+            <span class="__fr_date_sep">至</span>
             <input
               id="__fly_report_end_v031"
               type="text"
@@ -4902,87 +5318,119 @@
               class="__fly_report_date_input_v031"
             >
           </div>
+
+          <button
+            id="__fly_report_query_v031"
+            type="button"
+            class="__fr_primary"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"
+              xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <circle cx="11" cy="11" r="6.2"
+                stroke="currentColor" stroke-width="1.8"/>
+              <path d="m16 16 4 4"
+                stroke="currentColor" stroke-width="1.8"
+                stroke-linecap="round"/>
+            </svg>
+            <span>查询已选报表（3）</span>
+          </button>
+
+          <div class="__fr_results_wrap">
+            <div class="__fr_section_head">
+              <strong class="__fr_results_title">报表结果</strong>
+              <span class="__fr_section_hint">勾选参与批量 · 未勾选可单独查询</span>
+            </div>
+
+            <div
+              id="__fly_report_result_list_v031"
+              class="__fr_result_list"
+            ></div>
+          </div>
         </div>
 
-        <button
-          id="__fly_report_query_v031"
-          type="button"
-          style="
-            width:100%;
-            height:38px;
-            display:flex;
-            align-items:center;
-            justify-content:center;
-            gap:7px;
-            margin-top:12px;
-            border:0;
-            border-radius:8px;
-            background:#1677ff;
-            color:#fff;
-            font-family:inherit;
-            font-weight:700;
-            font-size:13px;
-            cursor:pointer;
-            box-shadow:0 3px 9px rgba(22,119,255,.18);
-          "
+        <div
+          id="__fly_report_view_ledger_v120"
+          class="__fr_view"
+          hidden
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-            xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-            <circle cx="11" cy="11" r="6.2"
-              stroke="currentColor" stroke-width="1.8"/>
-            <path d="m16 16 4 4"
-              stroke="currentColor" stroke-width="1.8"
-              stroke-linecap="round"/>
-          </svg>
-          <span>查询已选报表（3）</span>
-        </button>
-
-        <div style="
-          margin-top:14px;
-          padding-top:12px;
-          border-top:1px solid #edf1f6;
-        ">
-          <div style="
-            display:flex;
-            align-items:center;
-            justify-content:space-between;
-            margin-bottom:8px;
-          ">
-            <strong style="
-              color:#44556b;
-              font-size:12px;
-              font-weight:700;
-            ">报表结果</strong>
-
-            <span style="
-              color:#9aa7b8;
-              font-size:10px;
-            ">勾选参与批量 · 未勾选可单独查询</span>
+          <div class="__fr_ledger_hero">
+            <div class="__fr_ledger_hero_title">结账统计</div>
+            <div class="__fr_ledger_hero_desc">结账付款统计表 · 结账总金额　×　客户体检状况一览表 · 总条数</div>
           </div>
 
+          <div class="__fr_ledger_scope">
+            <span class="__fr_ledger_chip">当天</span>
+            <span class="__fr_ledger_chip">本月</span>
+            <span class="__fr_ledger_chip">X1 宝龙</span>
+            <span class="__fr_ledger_chip">X7 玫瑰园</span>
+          </div>
+
+          <button
+            id="__fly_ledger_query_v120"
+            type="button"
+            class="__fr_primary"
+          >
+            <svg class="__fr_ledger_query_icon" width="15" height="15" viewBox="0 0 24 24" fill="none"
+              xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <path d="M20 12a8 8 0 1 1-2.34-5.66"
+                stroke="currentColor" stroke-width="1.8"
+                stroke-linecap="round"/>
+              <path d="M20 4.5V9h-4.5"
+                stroke="currentColor" stroke-width="1.8"
+                stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>查询结账统计</span>
+            <i class="__fr_ledger_query_bar" aria-hidden="true"></i>
+          </button>
+
           <div
-            id="__fly_report_result_list_v031"
-            style="
-              display:flex;
-              flex-direction:column;
-              gap:8px;
-            "
+            id="__fly_ledger_result_v120"
+            class="__fr_ledger_result"
           ></div>
+
+          <div
+            id="__fly_ledger_copy_v121"
+            class="__fr_ledger_copy_row"
+            hidden
+          >
+            <button
+              id="__fly_ledger_copy_text_v121"
+              type="button"
+              class="__fr_ledger_copy"
+              title="复制结账统计文字，可直接粘贴到微信群"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <rect x="8.6" y="8.6" width="11" height="12" rx="2.4"
+                  stroke="currentColor" stroke-width="1.7"/>
+                <path d="M15.4 5.4v-.5A1.9 1.9 0 0 0 13.5 3H6.4A1.9 1.9 0 0 0 4.5 4.9v9.2A1.9 1.9 0 0 0 6.4 16h.7"
+                  stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+              </svg>
+              <span>复制文本</span>
+            </button>
+            <button
+              id="__fly_ledger_copy_image_v121"
+              type="button"
+              class="__fr_ledger_copy"
+              title="生成结账统计图片并复制，可直接粘贴到微信群"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+                xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <rect x="3.5" y="5" width="17" height="14" rx="2.6"
+                  stroke="currentColor" stroke-width="1.7"/>
+                <circle cx="8.6" cy="9.6" r="1.5"
+                  stroke="currentColor" stroke-width="1.5"/>
+                <path d="m5.2 17.2 4.6-4.4 3.3 3 2.2-2 3.5 3.4"
+                  stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span>复制图片</span>
+            </button>
+          </div>
         </div>
 
         <div
           id="__fly_report_status_v031"
-          style="
-            margin-top:10px;
-            padding:9px 10px;
-            border:1px solid #edf1f6;
-            border-radius:7px;
-            background:#f7f9fc;
-            color:#68778b;
-            font-size:11px;
-            line-height:1.5;
-            word-break:break-all;
-          "
+          class="__fr_status"
         >勾选常用报表后可批量查询，也可单独查询任意一张。</div>
       </div>
     `;
@@ -4993,188 +5441,1055 @@
       );
 
     style.textContent = `
-      #${PANEL_ID} .__fly_report_preset_btn_v031 {
-        height:32px;
-        padding:0 8px;
-        border:1px solid #d8e1ec;
-        border-radius:7px;
-        background:#fff;
-        color:#526175;
-        font-family:inherit;
-        font-size:11px;
-        font-weight:600;
-        cursor:pointer;
-        white-space:nowrap;
+      #${PANEL_ID},
+      #${PANEL_ID} * {
+        box-sizing: border-box;
+      }
+
+      #${PANEL_ID} {
+        --fr-accent: #0a6cff;
+        --fr-ink: #1b2433;
+        --fr-ink2: #5b6779;
+        --fr-ink3: #8b95a5;
+        --fr-line: rgba(15, 23, 42, .08);
+        --fr-line2: rgba(15, 23, 42, .13);
+        --fr-fill: rgba(244, 246, 250, .9);
+        --fr-ease: cubic-bezier(.32, .72, 0, 1);
+        font-variant-numeric: tabular-nums;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      #${PANEL_ID} button {
+        font-family: inherit;
+        -webkit-tap-highlight-color: transparent;
+      }
+
+      #${PANEL_ID} button:focus-visible,
+      #${PANEL_ID} input:focus-visible {
+        outline: none;
+        box-shadow: 0 0 0 3px rgba(10, 108, 255, .22);
+      }
+
+      /* ---------- 头部：半透明材质层 ---------- */
+      #${PANEL_ID} .__fr_head {
+        position: relative;
+        z-index: 2;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 14px;
+        border-bottom: 1px solid var(--fr-line);
+        background: rgba(247, 249, 252, .76);
+        -webkit-backdrop-filter: blur(20px) saturate(180%);
+        backdrop-filter: blur(20px) saturate(180%);
+      }
+
+      #${PANEL_ID} .__fr_head_left {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+
+      #${PANEL_ID} .__fr_logo {
+        width: 34px;
+        height: 34px;
+        flex: 0 0 34px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 10px;
+        background: linear-gradient(180deg, #e8f2ff 0%, #dbeaff 100%);
+        color: var(--fr-accent);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, .7);
+      }
+
+      #${PANEL_ID} .__fr_head_text {
+        min-width: 0;
+      }
+
+      #${PANEL_ID} .__fr_head_title_row {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+      }
+
+      #${PANEL_ID} .__fr_head_title {
+        margin: 0;
+        color: var(--fr-ink);
+        font-size: 15.5px;
+        line-height: 1.2;
+        font-weight: 700;
+        letter-spacing: -.01em;
+      }
+
+      #${PANEL_ID} .__fr_head_ver {
+        padding: 1px 6px;
+        border-radius: 6px;
+        background: rgba(15, 23, 42, .06);
+        color: var(--fr-ink3);
+        font-size: 10px;
+        line-height: 16px;
+        font-weight: 600;
+        letter-spacing: .02em;
+      }
+
+      #${PANEL_ID} .__fr_head_sub {
+        margin-top: 3px;
+        color: var(--fr-ink3);
+        font-size: 10.5px;
+        line-height: 1.2;
+        letter-spacing: .02em;
+      }
+
+      #${PANEL_ID} .__fr_close {
+        width: 28px;
+        height: 28px;
+        flex: 0 0 28px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border: 0;
+        border-radius: 8px;
+        background: rgba(15, 23, 42, .05);
+        color: #6f7c8f;
+        font-size: 16px;
+        line-height: 1;
+        cursor: pointer;
         transition:
-          border-color .12s ease,
-          background .12s ease,
-          color .12s ease,
-          box-shadow .12s ease;
+          background .18s ease,
+          color .18s ease,
+          transform .12s ease;
+      }
+
+      #${PANEL_ID} .__fr_close:hover {
+        background: rgba(15, 23, 42, .09);
+        color: #3d4a5c;
+      }
+
+      #${PANEL_ID} .__fr_close:active {
+        transform: scale(.92);
+      }
+
+      /* ---------- 主体 ---------- */
+      #${PANEL_ID} .__fr_body {
+        padding: 12px 14px 14px;
+        max-height: calc(100vh - 200px);
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(15, 23, 42, .18) transparent;
+      }
+
+      #${PANEL_ID} .__fr_body::-webkit-scrollbar {
+        width: 6px;
+      }
+
+      #${PANEL_ID} .__fr_body::-webkit-scrollbar-thumb {
+        border-radius: 3px;
+        background: rgba(15, 23, 42, .16);
+      }
+
+      /* ---------- 模块切换（分段控件 + 滑动拇指） ---------- */
+      #${PANEL_ID} .__fr_module {
+        position: relative;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        padding: 3px;
+        border-radius: 11px;
+        background: rgba(15, 23, 42, .06);
+        margin-bottom: 12px;
+      }
+
+      #${PANEL_ID} .__fr_module_thumb {
+        position: absolute;
+        top: 3px;
+        bottom: 3px;
+        left: 3px;
+        width: calc(50% - 3px);
+        border-radius: 8px;
+        background: #fff;
+        box-shadow:
+          0 1px 3px rgba(15, 23, 42, .14),
+          0 0 0 .5px rgba(15, 23, 42, .05);
+        transition: transform .38s var(--fr-ease);
+        will-change: transform;
+      }
+
+      #${PANEL_ID} .__fr_module.is-ledger .__fr_module_thumb {
+        transform: translateX(100%);
+      }
+
+      #${PANEL_ID} .__fr_module_btn {
+        position: relative;
+        z-index: 1;
+        height: 30px;
+        padding: 0 6px;
+        border: 0;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--fr-ink2);
+        font-size: 12.5px;
+        font-weight: 600;
+        letter-spacing: .01em;
+        cursor: pointer;
+        transition:
+          color .2s ease,
+          transform .12s ease;
+      }
+
+      #${PANEL_ID} .__fr_module_btn:active {
+        transform: scale(.97);
+      }
+
+      #${PANEL_ID} .__fr_module_btn.is-active {
+        color: var(--fr-ink);
+        font-weight: 700;
+      }
+
+      /* ---------- 视图切换 ---------- */
+      #${PANEL_ID} .__fr_view {
+        animation: __fr_rise .34s var(--fr-ease) both;
+      }
+
+      #${PANEL_ID} .__fr_view[hidden] {
+        display: none;
+      }
+
+      @keyframes __fr_rise {
+        from {
+          opacity: 0;
+          transform: translateY(6px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+
+      /* ---------- 小节标题 ---------- */
+      #${PANEL_ID} .__fr_section_head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 7px;
+      }
+
+      #${PANEL_ID} .__fr_section_head_gap {
+        margin-top: 12px;
+      }
+
+      #${PANEL_ID} .__fr_section_title {
+        color: var(--fr-ink2);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: .03em;
+      }
+
+      #${PANEL_ID} .__fr_section_hint {
+        color: var(--fr-ink3);
+        font-size: 10px;
+        letter-spacing: .01em;
+      }
+
+      #${PANEL_ID} .__fr_custom_hint {
+        display: none;
+        color: var(--fr-ink2);
+        font-size: 10px;
+      }
+
+      /* ---------- 常用区间 ---------- */
+      #${PANEL_ID} .__fr_preset_grid {
+        display: grid;
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+        gap: 6px;
+      }
+
+      #${PANEL_ID} .__fly_report_preset_btn_v031 {
+        height: 32px;
+        padding: 0 4px;
+        border: 1px solid var(--fr-line);
+        border-radius: 9px;
+        background: rgba(255, 255, 255, .86);
+        color: var(--fr-ink2);
+        font-family: inherit;
+        font-size: 11.5px;
+        font-weight: 600;
+        white-space: nowrap;
+        cursor: pointer;
+        transition:
+          background .18s ease,
+          border-color .18s ease,
+          color .18s ease,
+          transform .12s ease;
       }
 
       #${PANEL_ID} .__fly_report_preset_btn_v031:hover {
-        border-color:#9ec8ff;
-        color:#126de0;
+        border-color: rgba(10, 108, 255, .28);
+        color: var(--fr-accent);
+      }
+
+      #${PANEL_ID} .__fly_report_preset_btn_v031:active {
+        transform: scale(.96);
       }
 
       #${PANEL_ID} .__fly_report_preset_btn_v031.is-active {
-        border-color:#8fc0ff;
-        background:#eaf3ff;
-        color:#126de0;
-        font-weight:700;
-        box-shadow:0 1px 3px rgba(22,119,255,.08);
+        border-color: rgba(10, 108, 255, .34);
+        background: rgba(10, 108, 255, .1);
+        color: var(--fr-accent);
+        font-weight: 700;
+      }
+
+      /* ---------- 日期输入 ---------- */
+      #${PANEL_ID} .__fr_date_grid {
+        display: grid;
+        grid-template-columns: 1fr auto 1fr;
+        gap: 8px;
+        align-items: center;
+      }
+
+      #${PANEL_ID} .__fr_date_sep {
+        color: var(--fr-ink3);
+        font-size: 12px;
       }
 
       #${PANEL_ID} .__fly_report_date_input_v031 {
-        width:100%;
-        min-width:0;
-        height:35px;
-        box-sizing:border-box;
-        padding:0 10px;
-        border:1px solid #d7e0eb;
-        border-radius:7px;
-        outline:none;
-        background:#fff;
-        color:#26374b;
-        font-family:inherit;
-        font-size:13px;
-        font-weight:500;
+        width: 100%;
+        min-width: 0;
+        height: 36px;
+        padding: 0 10px;
+        border: 1px solid var(--fr-line2);
+        border-radius: 10px;
+        outline: none;
+        background: rgba(255, 255, 255, .92);
+        color: var(--fr-ink);
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 500;
         transition:
-          border-color .12s ease,
-          box-shadow .12s ease;
+          border-color .18s ease,
+          box-shadow .18s ease,
+          background .18s ease;
+      }
+
+      #${PANEL_ID} .__fly_report_date_input_v031::placeholder {
+        color: #a3adbb;
       }
 
       #${PANEL_ID} .__fly_report_date_input_v031:focus {
-        border-color:#8fc0ff;
-        box-shadow:0 0 0 2px rgba(22,119,255,.08);
+        border-color: rgba(10, 108, 255, .55);
+        background: #fff;
+        box-shadow: 0 0 0 3px rgba(10, 108, 255, .12);
+      }
+
+      /* ---------- 主按钮 ---------- */
+      #${PANEL_ID} .__fr_primary {
+        width: 100%;
+        height: 40px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        margin-top: 12px;
+        border: 0;
+        border-radius: 11px;
+        background: linear-gradient(180deg, #2488ff 0%, #0a6cff 100%);
+        color: #fff;
+        font-family: inherit;
+        font-size: 13.5px;
+        font-weight: 700;
+        letter-spacing: .01em;
+        cursor: pointer;
+        box-shadow:
+          0 8px 18px -8px rgba(10, 108, 255, .55),
+          inset 0 1px 0 rgba(255, 255, 255, .22);
+        transition:
+          transform .12s ease,
+          filter .18s ease,
+          box-shadow .18s ease;
+      }
+
+      #${PANEL_ID} .__fr_primary:hover {
+        filter: brightness(1.04);
+      }
+
+      #${PANEL_ID} .__fr_primary:active {
+        transform: scale(.985) translateY(.5px);
+        filter: brightness(.96);
+        box-shadow:
+          0 4px 10px -6px rgba(10, 108, 255, .45),
+          inset 0 1px 2px rgba(0, 0, 0, .08);
+      }
+
+      #${PANEL_ID} .__fr_primary:disabled {
+        background: #eef1f5;
+        color: #9aa4b2;
+        cursor: not-allowed;
+        box-shadow: none;
+        filter: none;
+        transform: none;
+      }
+
+      /* 结账统计查询中：按钮保持主色，图标旋转 + 底部进度条 */
+      #${PANEL_ID} #__fly_ledger_query_v120 {
+        position: relative;
+        overflow: hidden;
+      }
+
+      #${PANEL_ID} #__fly_ledger_query_v120.is-busy {
+        background: linear-gradient(180deg, #2488ff 0%, #0a6cff 100%);
+        color: #fff;
+        cursor: progress;
+        box-shadow:
+          0 8px 18px -8px rgba(10, 108, 255, .55),
+          inset 0 1px 0 rgba(255, 255, 255, .22);
+        filter: none;
+        transform: none;
+      }
+
+      #${PANEL_ID} #__fly_ledger_query_v120.is-busy .__fr_ledger_query_icon {
+        animation: __fr_ledger_spin .9s linear infinite;
+      }
+
+      #${PANEL_ID} #__fly_ledger_query_v120.is-busy.is-indeterminate .__fr_ledger_query_bar {
+        width: 38%;
+        animation: __fr_ledger_bar 1.1s ease-in-out infinite;
+      }
+
+      #${PANEL_ID} #__fly_ledger_query_v120 .__fr_ledger_query_bar {
+        position: absolute;
+        left: 0;
+        bottom: 0;
+        width: 0%;
+        height: 3px;
+        border-radius: 0 3px 3px 0;
+        background: rgba(255, 255, 255, .78);
+        transition: width .28s ease;
+        width: var(--fr-progress, 0%);
+        pointer-events: none;
+      }
+
+      @keyframes __fr_ledger_spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      @keyframes __fr_ledger_bar {
+        0% {
+          left: -38%;
+        }
+        100% {
+          left: 100%;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        #${PANEL_ID} #__fly_ledger_query_v120.is-busy .__fr_ledger_query_icon,
+        #${PANEL_ID} #__fly_ledger_query_v120.is-busy.is-indeterminate .__fr_ledger_query_bar {
+          animation: none;
+        }
+
+        #${PANEL_ID} #__fly_ledger_query_v120.is-busy.is-indeterminate .__fr_ledger_query_bar {
+          width: 38%;
+        }
+      }
+
+      /* ---------- 报表结果 ---------- */
+      #${PANEL_ID} .__fr_results_wrap {
+        margin-top: 14px;
+        padding-top: 12px;
+        border-top: 1px solid var(--fr-line);
+      }
+
+      #${PANEL_ID} .__fr_results_title {
+        color: #44556b;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: -.005em;
+      }
+
+      #${PANEL_ID} .__fr_result_list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
       }
 
       #${PANEL_ID} .__fly_report_result_row_v031 {
-        display:grid;
-        grid-template-columns:18px 30px minmax(0,1fr) auto;
-        gap:9px;
-        align-items:center;
-        min-height:58px;
-        padding:9px 9px;
-        box-sizing:border-box;
-        border:1px solid #e6edf5;
-        border-radius:9px;
-        background:#fbfcfe;
+        display: grid;
+        grid-template-columns: 18px 30px minmax(0, 1fr) auto;
+        gap: 9px;
+        align-items: center;
+        min-height: 58px;
+        padding: 9px 10px;
+        border: 1px solid var(--fr-line);
+        border-radius: 12px;
+        background: rgba(251, 252, 254, .92);
+        transition:
+          border-color .18s ease,
+          background .18s ease,
+          box-shadow .18s ease;
+      }
+
+      #${PANEL_ID} .__fly_report_result_row_v031:hover {
+        border-color: rgba(10, 108, 255, .22);
+        background: #fff;
+        box-shadow: 0 4px 14px -10px rgba(15, 23, 42, .22);
       }
 
       #${PANEL_ID} .__fly_report_select_v110 {
-        width:16px;
-        height:16px;
-        margin:0;
-        accent-color:#1677ff;
-        cursor:pointer;
+        width: 16px;
+        height: 16px;
+        margin: 0;
+        accent-color: var(--fr-accent);
+        cursor: pointer;
       }
 
       #${PANEL_ID} .__fly_report_result_icon_v031 {
-        width:30px;
-        height:30px;
-        display:flex;
-        align-items:center;
-        justify-content:center;
-        border-radius:8px;
-        background:#eaf3ff;
-        color:#1677ff;
+        width: 30px;
+        height: 30px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 9px;
+        background: rgba(10, 108, 255, .1);
+        color: var(--fr-accent);
       }
 
       #${PANEL_ID} .__fly_report_result_title_v031 {
-        color:#2f4056;
-        font-size:13px;
-        line-height:1.35;
-        font-weight:700;
+        color: var(--fr-ink);
+        font-size: 13px;
+        line-height: 1.35;
+        font-weight: 650;
+        letter-spacing: -.005em;
       }
 
       #${PANEL_ID} .__fly_report_result_detail_v031 {
-        margin-top:4px;
-        color:#6f7f93;
-        font-size:11px;
-        line-height:1.4;
+        margin-top: 4px;
+        color: var(--fr-ink2);
+        font-size: 11px;
+        line-height: 1.45;
       }
 
       #${PANEL_ID} .__fly_report_result_badge_v031 {
-        display:inline-flex;
-        align-items:center;
-        margin-left:6px;
-        padding:1px 6px;
-        border-radius:8px;
-        font-size:10px;
-        line-height:17px;
-        font-weight:700;
-        vertical-align:1px;
-      }
-
-      #${PANEL_ID} .__fly_report_action_v031 {
-        min-width:64px;
-        height:30px;
-        padding:0 9px;
-        border:0;
-        border-radius:7px;
-        background:#1677ff;
-        color:#fff;
-        font-family:inherit;
-        font-size:11px;
-        font-weight:700;
-        cursor:pointer;
-        white-space:nowrap;
-        box-shadow:0 2px 6px rgba(22,119,255,.15);
-      }
-
-      #${PANEL_ID} .__fly_report_action_v031.is-secondary {
-        border:1px solid #f2bf74;
-        background:#fff8ed;
-        color:#bb6d00;
-        box-shadow:none;
+        display: inline-flex;
+        align-items: center;
+        margin-left: 6px;
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-size: 10px;
+        line-height: 17px;
+        font-weight: 700;
+        vertical-align: 1px;
       }
 
       #${PANEL_ID} .__fly_report_actions_v024 {
-        display:flex;
-        align-items:center;
-        justify-content:flex-end;
-        gap:6px;
-        white-space:nowrap;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 6px;
+        white-space: nowrap;
+      }
+
+      #${PANEL_ID} .__fly_report_action_v031 {
+        min-width: 64px;
+        height: 30px;
+        padding: 0 11px;
+        border: 0;
+        border-radius: 8px;
+        background: rgba(10, 108, 255, .1);
+        color: var(--fr-accent);
+        font-family: inherit;
+        font-size: 11.5px;
+        font-weight: 700;
+        white-space: nowrap;
+        cursor: pointer;
+        transition:
+          background .18s ease,
+          transform .12s ease;
+      }
+
+      #${PANEL_ID} .__fly_report_action_v031:hover {
+        background: rgba(10, 108, 255, .16);
+      }
+
+      #${PANEL_ID} .__fly_report_action_v031:active {
+        transform: scale(.95);
+      }
+
+      #${PANEL_ID} .__fly_report_action_v031.is-secondary {
+        border: 1px solid rgba(255, 159, 10, .32);
+        background: rgba(255, 159, 10, .1);
+        color: #b25e00;
+      }
+
+      #${PANEL_ID} .__fly_report_action_v031.is-secondary:hover {
+        background: rgba(255, 159, 10, .16);
       }
 
       #${PANEL_ID} .__fly_report_status_link_v024 {
-        height:28px;
-        padding:0 8px;
-        border:1px solid #bfd6f5;
-        border-radius:6px;
-        background:#f4f8fe;
-        color:#3e6f9f;
-        font-family:inherit;
-        font-size:10px;
-        font-weight:700;
-        cursor:pointer;
-        white-space:nowrap;
-        box-shadow:none;
+        height: 28px;
+        padding: 0 9px;
+        border: 1px solid var(--fr-line2);
+        border-radius: 8px;
+        background: rgba(255, 255, 255, .7);
+        color: var(--fr-ink2);
+        font-family: inherit;
+        font-size: 10.5px;
+        font-weight: 600;
+        white-space: nowrap;
+        cursor: pointer;
         transition:
-          background .12s ease,
-          border-color .12s ease,
-          color .12s ease;
+          background .18s ease,
+          border-color .18s ease,
+          color .18s ease,
+          transform .12s ease;
       }
 
       #${PANEL_ID} .__fly_report_status_link_v024:hover {
-        border-color:#8fb9ee;
-        background:#eaf3ff;
-        color:#126de0;
+        border-color: rgba(10, 108, 255, .3);
+        background: rgba(10, 108, 255, .06);
+        color: var(--fr-accent);
+      }
+
+      #${PANEL_ID} .__fly_report_status_link_v024:active {
+        transform: scale(.95);
       }
 
       #${PANEL_ID} .__fly_report_action_v031:disabled {
-        border:1px solid #e0e6ee;
-        background:#f2f5f8;
-        color:#9aa7b8;
-        cursor:not-allowed;
-        box-shadow:none;
+        border: 1px solid var(--fr-line);
+        background: #f2f4f7;
+        color: #9aa4b2;
+        cursor: not-allowed;
+        box-shadow: none;
+        transform: none;
       }
 
       #${PANEL_ID} button:disabled {
-        cursor:not-allowed !important;
+        cursor: not-allowed !important;
+      }
+
+      /* ---------- 结账统计 ---------- */
+      #${PANEL_ID} .__fr_ledger_hero {
+        padding: 1px 1px 0;
+      }
+
+      #${PANEL_ID} .__fr_ledger_hero_title {
+        color: var(--fr-ink);
+        font-size: 15px;
+        line-height: 1.3;
+        font-weight: 700;
+        letter-spacing: -.012em;
+      }
+
+      #${PANEL_ID} .__fr_ledger_hero_desc {
+        margin-top: 4px;
+        color: var(--fr-ink3);
+        font-size: 11px;
+        line-height: 1.5;
+      }
+
+      #${PANEL_ID} .__fr_ledger_scope {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 10px;
+      }
+
+      #${PANEL_ID} .__fr_ledger_chip {
+        padding: 3px 8px;
+        border-radius: 999px;
+        background: var(--fr-fill);
+        box-shadow: inset 0 0 0 .5px var(--fr-line);
+        color: var(--fr-ink2);
+        font-size: 10.5px;
+        font-weight: 600;
+        line-height: 1.4;
+        letter-spacing: .01em;
+      }
+
+      #${PANEL_ID} .__fr_ledger_result {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        margin-top: 12px;
+      }
+
+      #${PANEL_ID} .__fr_ledger_hint {
+        padding: 16px 12px;
+        border: 1px solid var(--fr-line);
+        border-radius: 12px;
+        background: rgba(244, 246, 250, .7);
+        color: var(--fr-ink3);
+        font-size: 11.5px;
+        line-height: 1.55;
+        text-align: center;
+      }
+
+      #${PANEL_ID} .__fr_ledger_card {
+        overflow: hidden;
+        border: 1px solid var(--fr-line);
+        border-radius: 14px;
+        background: linear-gradient(180deg, rgba(255, 255, 255, .94) 0%, rgba(248, 250, 253, .94) 100%);
+        box-shadow:
+          0 1px 2px rgba(15, 23, 42, .04),
+          inset 0 1px 0 rgba(255, 255, 255, .8);
+      }
+
+      #${PANEL_ID} .__fr_ledger_card_head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 10px 12px 6px;
+      }
+
+      #${PANEL_ID} .__fr_ledger_card_name {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--fr-ink);
+        font-size: 12.5px;
+        font-weight: 700;
+        letter-spacing: .01em;
+      }
+
+      #${PANEL_ID} .__fr_ledger_card_name::before {
+        content: "";
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--fr-accent);
+        box-shadow: 0 0 0 3px rgba(10, 108, 255, .12);
+      }
+
+      #${PANEL_ID} .__fr_ledger_card_date {
+        color: var(--fr-ink3);
+        font-size: 10.5px;
+        letter-spacing: .01em;
+      }
+
+      #${PANEL_ID} .__fr_ledger_grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.08fr) minmax(0, 1.44fr) minmax(0, .48fr);
+        align-items: center;
+        column-gap: 8px;
+        padding: 0 12px;
+      }
+
+      #${PANEL_ID} .__fr_ledger_thead {
+        padding-bottom: 6px;
+        color: var(--fr-ink3);
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: .04em;
+      }
+
+      #${PANEL_ID} .__fr_ledger_thead span:nth-child(2),
+      #${PANEL_ID} .__fr_ledger_thead span:nth-child(3) {
+        text-align: right;
+      }
+
+      #${PANEL_ID} .__fr_ledger_row {
+        min-height: 38px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        border-top: 1px solid var(--fr-line);
+        transition: background .16s ease;
+      }
+
+      #${PANEL_ID} .__fr_ledger_row:hover {
+        background: rgba(10, 108, 255, .03);
+      }
+
+      #${PANEL_ID} .__fr_ledger_branch {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+      }
+
+      #${PANEL_ID} .__fr_ledger_branch_name {
+        overflow: hidden;
+        color: var(--fr-ink);
+        font-size: 12px;
+        font-weight: 600;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+      }
+
+      #${PANEL_ID} .__fr_ledger_branch_code {
+        flex: 0 0 auto;
+        padding: 1px 5px;
+        border-radius: 5px;
+        background: rgba(15, 23, 42, .06);
+        color: var(--fr-ink3);
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: .02em;
+      }
+
+      #${PANEL_ID} .__fr_ledger_amount {
+        display: flex;
+        align-items: baseline;
+        justify-content: flex-end;
+        gap: 5px;
+        min-width: 0;
+        text-align: right;
+        white-space: nowrap;
+      }
+
+      #${PANEL_ID} .__fr_ledger_amount_val {
+        color: var(--fr-ink);
+        font-size: 13.5px;
+        font-weight: 700;
+        letter-spacing: -.01em;
+        font-variant-numeric: tabular-nums;
+      }
+
+      #${PANEL_ID} .__fr_ledger_amount_wan {
+        flex: 0 0 auto;
+        min-width: 53px;
+        color: var(--fr-ink3);
+        font-size: 10.5px;
+        font-weight: 600;
+        line-height: 1.2;
+        letter-spacing: 0;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+
+      #${PANEL_ID} .__fr_ledger_total {
+        border-top: 1px solid var(--fr-line2);
+        background: linear-gradient(180deg, rgba(10, 108, 255, .06) 0%, rgba(10, 108, 255, .025) 100%);
+      }
+
+      #${PANEL_ID} .__fr_ledger_total:hover {
+        background: linear-gradient(180deg, rgba(10, 108, 255, .06) 0%, rgba(10, 108, 255, .025) 100%);
+      }
+
+      #${PANEL_ID} .__fr_ledger_total .__fr_ledger_branch_name {
+        font-weight: 700;
+      }
+
+      #${PANEL_ID} .__fr_ledger_total .__fr_ledger_amount_val {
+        color: var(--fr-accent);
+      }
+
+      #${PANEL_ID} .__fr_ledger_total .__fr_ledger_amount_wan {
+        color: rgba(10, 108, 255, .72);
+      }
+
+      #${PANEL_ID} .__fr_ledger_people {
+        color: var(--fr-ink);
+        font-size: 14px;
+        font-weight: 650;
+        text-align: right;
+        white-space: nowrap;
+      }
+
+      #${PANEL_ID} .__fr_ledger_people_unit {
+        margin-left: 2px;
+        color: var(--fr-ink3);
+        font-size: 10px;
+        font-weight: 500;
+      }
+
+      #${PANEL_ID} .__fr_ledger_error {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 12px;
+        border: 1px solid rgba(255, 59, 48, .22);
+        border-radius: 12px;
+        background: rgba(255, 59, 48, .06);
+        color: #b42318;
+        font-size: 11.5px;
+        line-height: 1.5;
+        word-break: break-word;
+      }
+
+      #${PANEL_ID} .__fr_ledger_retry {
+        flex: 0 0 auto;
+        height: 28px;
+        padding: 0 11px;
+        border: 0;
+        border-radius: 8px;
+        background: rgba(255, 59, 48, .12);
+        color: #b42318;
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 700;
+        cursor: pointer;
+        transition:
+          background .18s ease,
+          transform .12s ease;
+      }
+
+      #${PANEL_ID} .__fr_ledger_retry:hover {
+        background: rgba(255, 59, 48, .2);
+      }
+
+      #${PANEL_ID} .__fr_ledger_retry:active {
+        transform: scale(.95);
+      }
+
+      #${PANEL_ID} .__fr_ledger_copy_row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        margin-top: 12px;
+      }
+
+      #${PANEL_ID} .__fr_ledger_copy_row[hidden] {
+        display: none;
+      }
+
+      #${PANEL_ID} .__fr_ledger_copy {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        width: 100%;
+        height: 38px;
+        padding: 0 10px;
+        border: 1px solid var(--fr-line2);
+        border-radius: 11px;
+        background: rgba(255, 255, 255, .92);
+        color: var(--fr-ink);
+        font-size: 12.5px;
+        font-weight: 650;
+        letter-spacing: .01em;
+        white-space: nowrap;
+        cursor: pointer;
+        box-shadow:
+          0 1px 2px rgba(15, 23, 42, .04),
+          inset 0 1px 0 rgba(255, 255, 255, .9);
+        transition:
+          background .18s ease,
+          border-color .18s ease,
+          color .18s ease,
+          box-shadow .18s ease,
+          transform .14s var(--fr-ease);
+      }
+
+      #${PANEL_ID} .__fr_ledger_copy svg {
+        flex: 0 0 auto;
+        color: var(--fr-accent);
+      }
+
+      #${PANEL_ID} .__fr_ledger_copy:hover {
+        border-color: rgba(15, 23, 42, .2);
+        background: #fff;
+        box-shadow: 0 2px 8px rgba(15, 23, 42, .07);
+      }
+
+      #${PANEL_ID} .__fr_ledger_copy:active {
+        transform: scale(.98);
+      }
+
+      #${PANEL_ID} .__fr_ledger_copy.is-copied {
+        border-color: rgba(52, 199, 89, .45);
+        background: rgba(52, 199, 89, .1);
+        color: #1d7a37;
+      }
+
+      #${PANEL_ID} .__fr_ledger_copy.is-copied svg {
+        color: #1d7a37;
+      }
+
+      #${PANEL_ID} .__fr_ledger_copy.is-copy-failed {
+        border-color: rgba(255, 59, 48, .4);
+        background: rgba(255, 59, 48, .07);
+        color: #b42318;
+      }
+
+      #${PANEL_ID} .__fr_ledger_copy.is-copy-failed svg {
+        color: #b42318;
+      }
+
+      /* 骨架屏（查询中） */
+      #${PANEL_ID} .__fr_skel_head {
+        height: 10px;
+        width: 92px;
+        margin: 12px 12px 10px;
+        border-radius: 5px;
+        background: rgba(15, 23, 42, .07);
+      }
+
+      #${PANEL_ID} .__fr_skel_row {
+        height: 12px;
+        margin: 0 12px 12px;
+        border-radius: 6px;
+        background: linear-gradient(90deg, rgba(15, 23, 42, .06) 0%, rgba(15, 23, 42, .12) 50%, rgba(15, 23, 42, .06) 100%);
+        background-size: 200% 100%;
+        animation: __fr_shimmer 1.4s ease-in-out infinite;
+      }
+
+      #${PANEL_ID} .__fr_skel_row:nth-child(2) {
+        width: 88%;
+      }
+
+      #${PANEL_ID} .__fr_skel_row:nth-child(3) {
+        width: 76%;
+      }
+
+      @keyframes __fr_shimmer {
+        from {
+          background-position: 100% 0;
+        }
+        to {
+          background-position: -100% 0;
+        }
+      }
+
+      /* ---------- 底部状态条 ---------- */
+      #${PANEL_ID} .__fr_status {
+        margin-top: 12px;
+        padding: 9px 11px;
+        border: 1px solid var(--fr-line);
+        border-radius: 10px;
+        background: rgba(244, 246, 250, .8);
+        color: var(--fr-ink2);
+        font-size: 11.5px;
+        line-height: 1.55;
+        word-break: break-word;
+        transition:
+          background .2s ease,
+          border-color .2s ease,
+          color .2s ease;
+      }
+
+      /* ---------- 减弱动效 / 减弱透明 ---------- */
+      @media (prefers-reduced-motion: reduce) {
+        #${PANEL_ID} .__fr_view,
+        #${PANEL_ID} .__fr_module_thumb,
+        #${PANEL_ID} .__fr_skel_row {
+          animation: none !important;
+          transition: none !important;
+        }
+
+        #${PANEL_ID} button:active {
+          transform: none !important;
+        }
+      }
+
+      @media (prefers-reduced-transparency: reduce) {
+        #${PANEL_ID} .__fr_head {
+          background: #f5f7fa;
+          -webkit-backdrop-filter: none;
+          backdrop-filter: none;
+        }
+
+        #${PANEL_ID} .__fr_ledger_card {
+          background: #fff;
+        }
       }
     `;
+
 
     panel.appendChild(
       style
@@ -5231,14 +6546,83 @@
         "#__fly_report_status_v031"
       );
 
+    const moduleSwitch =
+      panel.querySelector(
+        "#__fly_report_module_switch_v120"
+      );
+
+    const moduleButtons =
+      Array.from(
+        panel.querySelectorAll(
+          "[data-module]"
+        )
+      );
+
+    const exportView =
+      panel.querySelector(
+        "#__fly_report_view_export_v120"
+      );
+
+    const ledgerView =
+      panel.querySelector(
+        "#__fly_report_view_ledger_v120"
+      );
+
+    const ledgerQueryButton =
+      panel.querySelector(
+        "#__fly_ledger_query_v120"
+      );
+
+    const ledgerResult =
+      panel.querySelector(
+        "#__fly_ledger_result_v120"
+      );
+
+    const ledgerCopyRow =
+      panel.querySelector(
+        "#__fly_ledger_copy_v121"
+      );
+
+    const ledgerCopyTextButton =
+      panel.querySelector(
+        "#__fly_ledger_copy_text_v121"
+      );
+
+    const ledgerCopyImageButton =
+      panel.querySelector(
+        "#__fly_ledger_copy_image_v121"
+      );
+
+    let ledgerCopyTextTimer =
+      0;
+
+    let ledgerCopyImageTimer =
+      0;
+
     let activePreset =
       "";
+
+    let activeModule =
+      "export";
 
     let queryBusy =
       false;
 
     let singleQueryBusy =
       false;
+
+    let ledgerBusy =
+      false;
+
+    let ledgerProgress = {
+      done:
+        0,
+      total:
+        0
+    };
+
+    let ledgerState =
+      null;
 
     const reportStates = {
       income:
@@ -5279,24 +6663,24 @@
 
       status.style.borderColor =
         type === "success"
-          ? "#ccebd2"
+          ? "rgba(52, 199, 89, .32)"
           : type === "error"
-            ? "#ffd4d0"
-            : "#edf1f6";
+            ? "rgba(255, 59, 48, .3)"
+            : "var(--fr-line)";
 
       status.style.background =
         type === "success"
-          ? "#f3fbf4"
+          ? "rgba(52, 199, 89, .08)"
           : type === "error"
-            ? "#fff5f4"
-            : "#f7f9fc";
+            ? "rgba(255, 59, 48, .06)"
+            : "rgba(244, 246, 250, .8)";
 
       status.style.color =
         type === "success"
-          ? "#2f8f46"
+          ? "#1d7a37"
           : type === "error"
-            ? "#cf3f35"
-            : "#68778b";
+            ? "#b42318"
+            : "var(--fr-ink2)";
     }
 
     function getPresetRange(
@@ -5313,6 +6697,21 @@
             endDate:
               today
           };
+
+        case "yesterday": {
+          const yesterday =
+            getChinaYesterday();
+
+          return {
+            startDate:
+              yesterday,
+            endDate:
+              yesterday
+          };
+        }
+
+        case "lastMonth":
+          return getChinaLastMonthRange();
 
         case "quarter":
           return {
@@ -5877,6 +7276,8 @@
       const allowed = [
         "today",
         "month",
+        "yesterday",
+        "lastMonth",
         "quarter",
         "year"
       ];
@@ -5925,6 +7326,1966 @@
       renderPresetState(
         ""
       );
+    }
+
+    // -------------------- 结账统计模块 --------------------
+
+    function formatLedgerMoney(
+      value
+    ) {
+      return (
+        "¥" +
+        toFiniteNumber(
+          value
+        ).toLocaleString(
+          "zh-CN",
+          {
+            minimumFractionDigits:
+              2,
+            maximumFractionDigits:
+              2
+          }
+        )
+      );
+    }
+
+    function formatLedgerCount(
+      value
+    ) {
+      return toFiniteNumber(
+        value
+      ).toLocaleString(
+        "zh-CN"
+      );
+    }
+
+    /*
+     * 金额换算成万元（固定两位小数，如 9.13万 / 218.15万）。
+     * 单元格里靠固定宽度 + 右对齐，让各行金额和万元列都各自对齐。
+     */
+    function formatLedgerWan(
+      value
+    ) {
+      const cents =
+        Math.round(
+          toFiniteNumber(
+            value
+          ) * 100
+        );
+
+      return (
+        (
+          cents /
+          1000000
+        ).toFixed(2) + "万"
+      );
+    }
+
+    function getLedgerPeriodTotal(
+      state,
+      periodKey
+    ) {
+      let cents =
+        0;
+
+      let people =
+        0;
+
+      LEDGER_BRANCHES.forEach(
+        branch => {
+          const item =
+            state?.data?.[
+              periodKey
+            ]?.[branch.code] ||
+            {};
+
+          cents +=
+            Math.round(
+              toFiniteNumber(
+                item.amount
+              ) * 100
+            );
+
+          people +=
+            toFiniteNumber(
+              item.people
+            );
+        }
+      );
+
+      return {
+        amount:
+          cents / 100,
+        people
+      };
+    }
+
+    function getLedgerAmountHtml(
+      value
+    ) {
+      return `
+        <div class="__fr_ledger_amount">
+          <span class="__fr_ledger_amount_val">${formatLedgerMoney(
+            value
+          )}</span>
+          <span class="__fr_ledger_amount_wan">${formatLedgerWan(
+            value
+          )}</span>
+        </div>
+      `;
+    }
+
+    function getLedgerRangeText(
+      range
+    ) {
+      const start =
+        cleanText(
+          range?.startDate
+        );
+
+      const end =
+        cleanText(
+          range?.endDate
+        );
+
+      return start ===
+        end
+        ? start
+        : `${start} ~ ${end}`;
+    }
+
+    /*
+     * 微信群文案里的金额格式：9.03万 / 0万 / 422.57万。
+     * 整数万的 .00 直接省掉（0.00万 -> 0万），有小数则保留两位。
+     */
+    function formatLedgerWanShort(
+      value
+    ) {
+      const cents =
+        Math.round(
+          toFiniteNumber(
+            value
+          ) * 100
+        );
+
+      let text =
+        (
+          cents /
+          1000000
+        ).toFixed(2);
+
+      if (
+        text.endsWith(
+          ".00"
+        )
+      ) {
+        text = text.slice(
+          0,
+          -3
+        );
+      }
+
+      return `${text}万`;
+    }
+
+    function getLedgerCopyDateLabel(
+      state
+    ) {
+      const raw =
+        cleanText(
+          state?.ranges?.today
+            ?.endDate
+        ) ||
+        getChinaToday();
+
+      const matched =
+        /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(
+          raw
+        );
+
+      if (!matched) {
+        return raw;
+      }
+
+      return `${Number(
+        matched[2]
+      )}月${Number(
+        matched[3]
+      )}日`;
+    }
+
+    /*
+     * 复制到剪贴板的文字：按微信群汇报口径，一行一家店。
+     */
+    function getLedgerCopyText(
+      state
+    ) {
+      const lines = [
+        `${getLedgerCopyDateLabel(state)}收入：`
+      ];
+
+      LEDGER_BRANCHES.forEach(
+        branch => {
+          const item =
+            state?.data?.today?.[
+              branch.code
+            ] ||
+            {};
+
+          lines.push(
+            `${branch.copyName}：${formatLedgerWanShort(
+              item.amount
+            )}，${Math.round(
+              toFiniteNumber(
+                item.people
+              )
+            )}人`
+          );
+        }
+      );
+
+      const todayTotal =
+        getLedgerPeriodTotal(
+          state,
+          "today"
+        );
+
+      const monthTotal =
+        getLedgerPeriodTotal(
+          state,
+          "month"
+        );
+
+      lines.push(
+        `当日合计：${formatLedgerWanShort(
+          todayTotal.amount
+        )}`
+      );
+
+      lines.push(
+        `当月累计：${formatLedgerWanShort(
+          monthTotal.amount
+        )}`
+      );
+
+      return lines.join(
+        "\n"
+      );
+    }
+
+    function copyTextToClipboard(
+      text
+    ) {
+      return new Promise(
+        resolve => {
+          if (
+            navigator.clipboard &&
+            window.isSecureContext
+          ) {
+            navigator.clipboard
+              .writeText(
+                text
+              )
+              .then(
+                () =>
+                  resolve(
+                    true
+                  ),
+                () => {
+                  resolve(
+                    legacyCopyText(
+                      text
+                    )
+                  );
+                }
+              );
+
+            return;
+          }
+
+          resolve(
+            legacyCopyText(
+              text
+            )
+          );
+        }
+      );
+    }
+
+    function legacyCopyText(
+      text
+    ) {
+      try {
+        const area =
+          document.createElement(
+            "textarea"
+          );
+
+        area.value =
+          text;
+
+        area.setAttribute(
+          "readonly",
+          ""
+        );
+
+        area.style.position =
+          "fixed";
+
+        area.style.top =
+          "-9999px";
+
+        area.style.opacity =
+          "0";
+
+        document.body.appendChild(
+          area
+        );
+
+        area.select();
+
+        area.setSelectionRange(
+          0,
+          area.value.length
+        );
+
+        const ok =
+          document.execCommand(
+            "copy"
+          );
+
+        area.remove();
+
+        return ok;
+      } catch (error) {
+        return false;
+      }
+    }
+
+    function resetLedgerCopyButton(
+      button,
+      defaultLabel
+    ) {
+      if (!button) {
+        return;
+      }
+
+      button.classList.remove(
+        "is-copied",
+        "is-copy-failed"
+      );
+
+      const label =
+        button.querySelector(
+          "span"
+        );
+
+      if (label) {
+        label.textContent =
+          defaultLabel;
+      }
+    }
+
+    function resetAllLedgerCopyButtons() {
+      clearTimeout(
+        ledgerCopyTextTimer
+      );
+
+      clearTimeout(
+        ledgerCopyImageTimer
+      );
+
+      resetLedgerCopyButton(
+        ledgerCopyTextButton,
+        "复制文本"
+      );
+
+      resetLedgerCopyButton(
+        ledgerCopyImageButton,
+        "复制图片"
+      );
+    }
+
+    function flashLedgerCopyButton(
+      button,
+      key,
+      ok,
+      okLabel,
+      failLabel
+    ) {
+      if (!button) {
+        return;
+      }
+
+      clearTimeout(
+        key === "text"
+          ? ledgerCopyTextTimer
+          : ledgerCopyImageTimer
+      );
+
+      button.classList.toggle(
+        "is-copied",
+        ok
+      );
+
+      button.classList.toggle(
+        "is-copy-failed",
+        !ok
+      );
+
+      const label =
+        button.querySelector(
+          "span"
+        );
+
+      if (label) {
+        label.textContent =
+          ok
+            ? okLabel
+            : failLabel;
+      }
+
+      const defaultLabel =
+        key === "text"
+          ? "复制文本"
+          : "复制图片";
+
+      const timer =
+        setTimeout(
+          () => {
+            resetLedgerCopyButton(
+              button,
+              defaultLabel
+            );
+          },
+          2000
+        );
+
+      if (key === "text") {
+        ledgerCopyTextTimer =
+          timer;
+      } else {
+        ledgerCopyImageTimer =
+          timer;
+      }
+    }
+
+    async function handleLedgerTextCopy() {
+      if (
+        !ledgerState ||
+        ledgerState.kind !==
+          "ready"
+      ) {
+        return;
+      }
+
+      const ok =
+        await copyTextToClipboard(
+          getLedgerCopyText(
+            ledgerState
+          )
+        );
+
+      flashLedgerCopyButton(
+        ledgerCopyTextButton,
+        "text",
+        ok,
+        "已复制文本",
+        "复制失败，请重试"
+      );
+    }
+
+    function traceRoundedRect(
+      ctx,
+      x,
+      y,
+      width,
+      height,
+      radius
+    ) {
+      const r =
+        Math.min(
+          radius,
+          width / 2,
+          height / 2
+        );
+
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + width, y, x + width, y + height, r);
+      ctx.arcTo(x + width, y + height, x, y + height, r);
+      ctx.arcTo(x, y + height, x, y, r);
+      ctx.arcTo(x, y, x + width, y, r);
+      ctx.closePath();
+    }
+
+    function formatLedgerImageStamp() {
+      const now =
+        new Date();
+
+      const pad =
+        value =>
+          String(
+            value
+          ).padStart(
+            2,
+            "0"
+          );
+
+      return `${now.getFullYear()}-${pad(
+        now.getMonth() + 1
+      )}-${pad(
+        now.getDate()
+      )} ${pad(
+        now.getHours()
+      )}:${pad(
+        now.getMinutes()
+      )}`;
+    }
+
+    /*
+     * 把当前结账统计画成一张 750px 宽的 PNG 长图，
+     * 样式与面板一致，方便直接贴到微信群。
+     */
+    function buildLedgerImageCanvas(
+      state
+    ) {
+      const WIDTH =
+        750;
+
+      const PAD_X =
+        36;
+
+      const CARD_PAD =
+        26;
+
+      const FONT_STACK =
+        "'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+
+      const font =
+        (
+          weight,
+          size
+        ) =>
+          `${weight} ${size}px ${FONT_STACK}`;
+
+      const cards =
+        LEDGER_PERIODS.map(
+          period => {
+            const range =
+              state?.ranges?.[
+                period.key
+              ] || {};
+
+            return {
+              label:
+                period.label,
+
+              dateText:
+                getLedgerRangeText(
+                  range
+                ),
+
+              rows:
+                LEDGER_BRANCHES.map(
+                  branch => {
+                    const item =
+                      state?.data?.[
+                        period.key
+                      ]?.[branch.code] ||
+                      {};
+
+                    return {
+                      name:
+                        branch.name,
+
+                      code:
+                        branch.code,
+
+                      amountText:
+                        formatLedgerMoney(
+                          item.amount
+                        ),
+
+                      wanText:
+                        formatLedgerWan(
+                          item.amount
+                        ),
+
+                      peopleText:
+                        formatLedgerCount(
+                          item.people
+                        )
+                    };
+                  }
+                ),
+
+              total:
+                getLedgerPeriodTotal(
+                  state,
+                  period.key
+                )
+            };
+          }
+        );
+
+      const HEADER_H =
+        140;
+
+      const CARD_HEAD_H =
+        98;
+
+      const ROW_H =
+        60;
+
+      const TOTAL_H =
+        62;
+
+      const CARD_BOTTOM_PAD =
+        10;
+
+      const CARD_H =
+        CARD_HEAD_H +
+        ROW_H * 2 +
+        TOTAL_H +
+        CARD_BOTTOM_PAD;
+
+      const CARD_GAP =
+        20;
+
+      const FOOTER_H =
+        66;
+
+      const HEIGHT =
+        HEADER_H +
+        cards.length *
+          CARD_H +
+        (cards.length - 1) *
+          CARD_GAP +
+        FOOTER_H;
+
+      const canvas =
+        document.createElement(
+          "canvas"
+        );
+
+      canvas.width =
+        WIDTH;
+
+      canvas.height =
+        HEIGHT;
+
+      const ctx =
+        canvas.getContext(
+          "2d"
+        );
+
+      if (!ctx) {
+        return null;
+      }
+
+      ctx.fillStyle =
+        "#f2f5fa";
+
+      ctx.fillRect(
+        0,
+        0,
+        WIDTH,
+        HEIGHT
+      );
+
+      const cardX =
+        PAD_X;
+
+      const cardW =
+        WIDTH - PAD_X * 2;
+
+      const innerX =
+        cardX + CARD_PAD;
+
+      const innerR =
+        cardX + cardW - CARD_PAD;
+
+      /*
+       * 按实际字体测量列宽，保证「万元」和「人数」两列不互相挤压。
+       */
+      const peopleTexts = [];
+
+      const wanTexts = [];
+
+      cards.forEach(
+        card => {
+          card.rows.forEach(
+            row => {
+              peopleTexts.push(
+                row.peopleText
+              );
+
+              wanTexts.push(
+                row.wanText
+              );
+            }
+          );
+
+          peopleTexts.push(
+            formatLedgerCount(
+              card.total.people
+            )
+          );
+
+          wanTexts.push(
+            formatLedgerWan(
+              card.total.amount
+            )
+          );
+        }
+      );
+
+      let peopleTextWidth =
+        0;
+
+      peopleTexts.forEach(
+        text => {
+          ctx.font =
+            font(
+              700,
+              26
+            );
+
+          peopleTextWidth =
+            Math.max(
+              peopleTextWidth,
+              ctx.measureText(
+                text
+              ).width
+            );
+        }
+      );
+
+      ctx.font =
+        font(
+          500,
+          17
+        );
+
+      const peopleUnitWidth =
+        ctx.measureText(
+          "人"
+        ).width;
+
+      const peopleColWidth =
+        peopleTextWidth +
+        peopleUnitWidth +
+        3;
+
+      let wanColWidth =
+        0;
+
+      ctx.font =
+        font(
+          600,
+          19
+        );
+
+      wanTexts.forEach(
+        text => {
+          wanColWidth =
+            Math.max(
+              wanColWidth,
+              ctx.measureText(
+                text
+              ).width
+            );
+        }
+      );
+
+      const peopleRight =
+        innerR;
+
+      const wanRight =
+        peopleRight -
+        peopleColWidth -
+        14;
+
+      const valRight =
+        wanRight -
+        wanColWidth -
+        14;
+
+      const todayText =
+        cleanText(
+          state?.ranges?.today
+            ?.endDate
+        ) || getChinaToday();
+
+      ctx.textBaseline =
+        "alphabetic";
+
+      ctx.textAlign =
+        "left";
+
+      ctx.fillStyle =
+        "#1b2433";
+
+      ctx.font =
+        font(
+          700,
+          36
+        );
+
+      ctx.fillText(
+        "结账统计",
+        PAD_X + 2,
+        68
+      );
+
+      ctx.textAlign =
+        "right";
+
+      ctx.fillStyle =
+        "#8b95a5";
+
+      ctx.font =
+        font(
+          500,
+          22
+        );
+
+      ctx.fillText(
+        todayText,
+        WIDTH - PAD_X - 2,
+        64
+      );
+
+      ctx.textAlign =
+        "left";
+
+      ctx.fillStyle =
+        "#8b95a5";
+
+      ctx.font =
+        font(
+          500,
+          19
+        );
+
+      ctx.fillText(
+        "结账付款统计表 · 结账总金额　×　客户体检状况一览表 · 总条数",
+        PAD_X + 2,
+        108
+      );
+
+      let cardY =
+        HEADER_H;
+
+      cards.forEach(
+        card => {
+          traceRoundedRect(
+            ctx,
+            cardX,
+            cardY,
+            cardW,
+            CARD_H,
+            22
+          );
+
+          ctx.fillStyle =
+            "#ffffff";
+
+          ctx.fill();
+
+          const totalTop =
+            cardY +
+            CARD_HEAD_H +
+            ROW_H * 2;
+
+          ctx.save();
+
+          traceRoundedRect(
+            ctx,
+            cardX,
+            cardY,
+            cardW,
+            CARD_H,
+            22
+          );
+
+          ctx.clip();
+
+          ctx.fillStyle =
+            "#edf4ff";
+
+          ctx.fillRect(
+            cardX,
+            totalTop,
+            cardW,
+            CARD_H -
+              (totalTop -
+                cardY)
+          );
+
+          ctx.restore();
+
+          const headCenterY =
+            cardY + 40;
+
+          ctx.fillStyle =
+            "#0a6cff";
+
+          ctx.beginPath();
+
+          ctx.arc(
+            innerX + 6,
+            headCenterY,
+            5,
+            0,
+            Math.PI * 2
+          );
+
+          ctx.fill();
+
+          ctx.textBaseline =
+            "middle";
+
+          ctx.textAlign =
+            "left";
+
+          ctx.fillStyle =
+            "#1b2433";
+
+          ctx.font =
+            font(
+              700,
+              26
+            );
+
+          ctx.fillText(
+            card.label,
+            innerX + 22,
+            headCenterY + 1
+          );
+
+          ctx.textAlign =
+            "right";
+
+          ctx.fillStyle =
+            "#8b95a5";
+
+          ctx.font =
+            font(
+              500,
+              20
+            );
+
+          ctx.fillText(
+            card.dateText,
+            innerR,
+            headCenterY + 1
+          );
+
+          const theadY =
+            cardY + 78;
+
+          ctx.fillStyle =
+            "#8b95a5";
+
+          ctx.font =
+            font(
+              600,
+              18
+            );
+
+          ctx.textAlign =
+            "left";
+
+          ctx.fillText(
+            "分院",
+            innerX,
+            theadY
+          );
+
+          ctx.textAlign =
+            "right";
+
+          ctx.fillText(
+            "结账总金额",
+            wanRight,
+            theadY
+          );
+
+          ctx.fillText(
+            "人数",
+            peopleRight,
+            theadY
+          );
+
+          card.rows.forEach(
+            (
+              row,
+              index
+            ) => {
+              const rowTop =
+                cardY +
+                CARD_HEAD_H +
+                index *
+                  ROW_H;
+
+              ctx.strokeStyle =
+                "#eef1f5";
+
+              ctx.lineWidth =
+                1;
+
+              ctx.beginPath();
+
+              ctx.moveTo(
+                innerX,
+                rowTop + 0.5
+              );
+
+              ctx.lineTo(
+                innerR,
+                rowTop + 0.5
+              );
+
+              ctx.stroke();
+
+              const cy =
+                rowTop +
+                ROW_H / 2;
+
+              ctx.textBaseline =
+                "middle";
+
+              ctx.textAlign =
+                "left";
+
+              ctx.fillStyle =
+                "#1b2433";
+
+              ctx.font =
+                font(
+                  600,
+                  23
+                );
+
+              ctx.fillText(
+                row.name,
+                innerX,
+                cy
+              );
+
+              const nameWidth =
+                ctx.measureText(
+                  row.name
+                ).width;
+
+              ctx.font =
+                font(
+                  700,
+                  16
+                );
+
+              const codeWidth =
+                ctx.measureText(
+                  row.code
+                ).width;
+
+              const chipW =
+                codeWidth + 18;
+
+              const chipH =
+                24;
+
+              const chipX =
+                innerX +
+                nameWidth +
+                10;
+
+              traceRoundedRect(
+                ctx,
+                chipX,
+                cy - chipH / 2,
+                chipW,
+                chipH,
+                7
+              );
+
+              ctx.fillStyle =
+                "rgba(15, 23, 42, .06)";
+
+              ctx.fill();
+
+              ctx.fillStyle =
+                "#8b95a5";
+
+              ctx.textAlign =
+                "center";
+
+              ctx.fillText(
+                row.code,
+                chipX + chipW / 2,
+                cy + 1
+              );
+
+              ctx.textAlign =
+                "right";
+
+              ctx.fillStyle =
+                "#1b2433";
+
+              ctx.font =
+                font(
+                  700,
+                  26
+                );
+
+              ctx.fillText(
+                row.amountText,
+                valRight,
+                cy + 1
+              );
+
+              ctx.fillStyle =
+                "#8b95a5";
+
+              ctx.font =
+                font(
+                  600,
+                  19
+                );
+
+              ctx.fillText(
+                row.wanText,
+                wanRight,
+                cy + 2
+              );
+
+              ctx.font =
+                font(
+                  500,
+                  17
+                );
+
+              const unitWidth =
+                ctx.measureText(
+                  "人"
+                ).width;
+
+              ctx.fillText(
+                "人",
+                peopleRight,
+                cy + 2
+              );
+
+              ctx.fillStyle =
+                "#1b2433";
+
+              ctx.font =
+                font(
+                  600,
+                  26
+                );
+
+              ctx.fillText(
+                row.peopleText,
+                peopleRight -
+                  unitWidth -
+                  3,
+                cy + 1
+              );
+            }
+          );
+
+          const totalY =
+            totalTop +
+            TOTAL_H / 2;
+
+          ctx.strokeStyle =
+            "#d5e2f7";
+
+          ctx.lineWidth =
+            1;
+
+          ctx.beginPath();
+
+          ctx.moveTo(
+            innerX,
+            totalTop + 0.5
+          );
+
+          ctx.lineTo(
+            innerR,
+            totalTop + 0.5
+          );
+
+          ctx.stroke();
+
+          ctx.textBaseline =
+            "middle";
+
+          ctx.textAlign =
+            "left";
+
+          ctx.fillStyle =
+            "#1b2433";
+
+          ctx.font =
+            font(
+              700,
+              24
+            );
+
+          ctx.fillText(
+            "汇总",
+            innerX,
+            totalY + 1
+          );
+
+          ctx.textAlign =
+            "right";
+
+          ctx.fillStyle =
+            "#0a6cff";
+
+          ctx.font =
+            font(
+              700,
+              26
+            );
+
+          ctx.fillText(
+            formatLedgerMoney(
+              card.total.amount
+            ),
+            valRight,
+            totalY + 1
+          );
+
+          ctx.fillStyle =
+            "rgba(10, 108, 255, .72)";
+
+          ctx.font =
+            font(
+              600,
+              19
+            );
+
+          ctx.fillText(
+            formatLedgerWan(
+              card.total.amount
+            ),
+            wanRight,
+            totalY + 2
+          );
+
+          ctx.fillStyle =
+            "#8b95a5";
+
+          ctx.font =
+            font(
+              500,
+              17
+            );
+
+          const totalUnitWidth =
+            ctx.measureText(
+              "人"
+            ).width;
+
+          ctx.fillText(
+            "人",
+            peopleRight,
+            totalY + 2
+          );
+
+          ctx.fillStyle =
+            "#1b2433";
+
+          ctx.font =
+            font(
+              700,
+              26
+            );
+
+          ctx.fillText(
+            formatLedgerCount(
+              card.total.people
+            ),
+            peopleRight -
+              totalUnitWidth -
+              3,
+            totalY + 1
+          );
+
+          traceRoundedRect(
+            ctx,
+            cardX,
+            cardY,
+            cardW,
+            CARD_H,
+            22
+          );
+
+          ctx.strokeStyle =
+            "#e2e8f1";
+
+          ctx.lineWidth =
+            1.5;
+
+          ctx.stroke();
+
+          cardY +=
+            CARD_H +
+            CARD_GAP;
+        }
+      );
+
+      ctx.textBaseline =
+        "middle";
+
+      ctx.textAlign =
+        "center";
+
+      ctx.fillStyle =
+        "#9aa4b3";
+
+      ctx.font =
+        font(
+          500,
+          18
+        );
+
+      ctx.fillText(
+        `统计时间：${formatLedgerImageStamp()}`,
+        WIDTH / 2,
+        HEIGHT - 32
+      );
+
+      return canvas;
+    }
+
+    function ledgerCanvasToBlob(
+      canvas
+    ) {
+      return new Promise(
+        resolve => {
+          try {
+            canvas.toBlob(
+              blob =>
+                resolve(
+                  blob || null
+                ),
+              "image/png"
+            );
+          } catch (error) {
+            resolve(
+              null
+            );
+          }
+        }
+      );
+    }
+
+    function downloadLedgerImage(
+      blob,
+      state
+    ) {
+      try {
+        const todayText =
+          cleanText(
+            state?.ranges?.today
+              ?.endDate
+          ) || getChinaToday();
+
+        const url =
+          URL.createObjectURL(
+            blob
+          );
+
+        const link =
+          document.createElement(
+            "a"
+          );
+
+        link.href =
+          url;
+
+        link.download = `结账统计-${todayText}.png`;
+
+        link.style.display =
+          "none";
+
+        document.body.appendChild(
+          link
+        );
+
+        link.click();
+
+        link.remove();
+
+        setTimeout(
+          () =>
+            URL.revokeObjectURL(
+              url
+            ),
+          4000
+        );
+
+        return true;
+      } catch (error) {
+        return false;
+      }
+    }
+
+    async function handleLedgerImageCopy() {
+      if (
+        !ledgerState ||
+        ledgerState.kind !==
+          "ready"
+      ) {
+        return;
+      }
+
+      const canvas =
+        buildLedgerImageCanvas(
+          ledgerState
+        );
+
+      const blob =
+        canvas
+          ? await ledgerCanvasToBlob(
+              canvas
+            )
+          : null;
+
+      if (!blob) {
+        flashLedgerCopyButton(
+          ledgerCopyImageButton,
+          "image",
+          false,
+          "",
+          "生成图片失败"
+        );
+
+        return;
+      }
+
+      let copied =
+        false;
+
+      try {
+        if (
+          navigator.clipboard &&
+          typeof navigator
+            .clipboard.write ===
+            "function" &&
+          typeof window
+            .ClipboardItem ===
+            "function"
+        ) {
+          await navigator.clipboard.write(
+            [
+              new ClipboardItem(
+                {
+                  "image/png":
+                    blob
+                }
+              )
+            ]
+          );
+
+          copied =
+            true;
+        }
+      } catch (error) {
+        copied =
+          false;
+      }
+
+      if (copied) {
+        flashLedgerCopyButton(
+          ledgerCopyImageButton,
+          "image",
+          true,
+          "已复制图片",
+          "复制失败，请重试"
+        );
+
+        return;
+      }
+
+      /*
+       * 浏览器不允许写图片剪贴板时，退一步直接下载 PNG，
+       * 至少保证这张图能拿到手。
+       */
+      if (
+        downloadLedgerImage(
+          blob,
+          ledgerState
+        )
+      ) {
+        flashLedgerCopyButton(
+          ledgerCopyImageButton,
+          "image",
+          true,
+          "已下载图片",
+          "复制失败，请重试"
+        );
+
+        return;
+      }
+
+      flashLedgerCopyButton(
+        ledgerCopyImageButton,
+        "image",
+        false,
+        "",
+        "复制失败，请重试"
+      );
+    }
+
+    function getLedgerSkeletonHtml() {
+      return LEDGER_PERIODS.map(
+        () => `
+          <div class="__fr_ledger_card">
+            <div class="__fr_skel_head"></div>
+            <div class="__fr_skel_row"></div>
+            <div class="__fr_skel_row"></div>
+          </div>
+        `
+      ).join("");
+    }
+
+    function renderLedger() {
+      if (!ledgerResult) {
+        return;
+      }
+
+      const state =
+        ledgerState;
+
+      const canCopy =
+        Boolean(
+          state &&
+            state.kind ===
+              "ready"
+        );
+
+      if (ledgerCopyRow) {
+        ledgerCopyRow.hidden =
+          !canCopy;
+
+        if (!canCopy) {
+          resetAllLedgerCopyButtons();
+        }
+      }
+
+      if (!state) {
+        ledgerResult.innerHTML = `
+          <div class="__fr_ledger_hint">
+            点击上方「查询结账统计」<br>
+            获取当天与本月的结账总金额、体检人数。
+          </div>
+        `;
+        return;
+      }
+
+      if (
+        state.kind ===
+        "querying"
+      ) {
+        ledgerResult.innerHTML =
+          getLedgerSkeletonHtml();
+        return;
+      }
+
+      if (
+        state.kind ===
+        "error"
+      ) {
+        ledgerResult.innerHTML = `
+          <div class="__fr_ledger_error">
+            <div>${escapeHtmlText(
+              state.message ||
+              "查询失败"
+            )}</div>
+            <button
+              type="button"
+              class="__fr_ledger_retry"
+              data-ledger-action="retry"
+            >重试</button>
+          </div>
+        `;
+
+        ledgerResult
+          .querySelector(
+            '[data-ledger-action="retry"]'
+          )
+          ?.addEventListener(
+            "click",
+            () => {
+              void runLedgerQuery();
+            }
+          );
+
+        return;
+      }
+
+      const ranges =
+        state.ranges || {};
+
+      ledgerResult.innerHTML =
+        LEDGER_PERIODS.map(
+          period => {
+            const range =
+              ranges[period.key] || {};
+
+            const dateText =
+              getLedgerRangeText(
+                range
+              );
+
+            const total =
+              getLedgerPeriodTotal(
+                state,
+                period.key
+              );
+
+            const rows =
+              LEDGER_BRANCHES.map(
+                branch => {
+                  const item =
+                    state.data?.[
+                      period.key
+                    ]?.[branch.code] ||
+                    {};
+
+                  return `
+                    <div class="__fr_ledger_grid __fr_ledger_row">
+                      <div class="__fr_ledger_branch">
+                        <span class="__fr_ledger_branch_name">${escapeHtmlText(
+                          branch.name
+                        )}</span>
+                        <span class="__fr_ledger_branch_code">${branch.code}</span>
+                      </div>
+                      ${getLedgerAmountHtml(
+                        item.amount
+                      )}
+                      <div class="__fr_ledger_people">${formatLedgerCount(
+                        item.people
+                      )}<span class="__fr_ledger_people_unit">人</span></div>
+                    </div>
+                  `;
+                }
+              ).join("");
+
+            return `
+              <section class="__fr_ledger_card">
+                <div class="__fr_ledger_card_head">
+                  <span class="__fr_ledger_card_name">${period.label}</span>
+                  <span class="__fr_ledger_card_date">${escapeHtmlText(
+                    dateText
+                  )}</span>
+                </div>
+                <div class="__fr_ledger_grid __fr_ledger_thead">
+                  <span>分院</span>
+                  <span>结账总金额</span>
+                  <span>人数</span>
+                </div>
+                ${rows}
+                <div class="__fr_ledger_grid __fr_ledger_row __fr_ledger_total">
+                  <div class="__fr_ledger_branch">
+                    <span class="__fr_ledger_branch_name">汇总</span>
+                  </div>
+                  ${getLedgerAmountHtml(
+                    total.amount
+                  )}
+                  <div class="__fr_ledger_people">${formatLedgerCount(
+                    total.people
+                  )}<span class="__fr_ledger_people_unit">人</span></div>
+                </div>
+              </section>
+            `;
+          }
+        ).join("");
+    }
+
+    function updateLedgerButton() {
+      if (!ledgerQueryButton) {
+        return;
+      }
+
+      const label =
+        ledgerQueryButton.querySelector(
+          "span"
+        );
+
+      const total =
+        Math.max(
+          0,
+          Number(
+            ledgerProgress.total
+          ) || 0
+        );
+
+      const done =
+        ledgerBusy
+          ? Math.max(
+              0,
+              Math.min(
+                Number(
+                  ledgerProgress.done
+                ) || 0,
+                total
+              )
+            )
+          : 0;
+
+      const percent =
+        total > 0
+          ? Math.round(
+              (done / total) *
+                100
+            )
+          : 0;
+
+      ledgerQueryButton.disabled =
+        ledgerBusy;
+
+      ledgerQueryButton.classList.toggle(
+        "is-busy",
+        ledgerBusy
+      );
+
+      ledgerQueryButton.style.cursor =
+        ledgerBusy
+          ? "progress"
+          : "pointer";
+
+      ledgerQueryButton.style.setProperty(
+        "--fr-progress",
+        ledgerBusy
+          ? `${percent}%`
+          : "0%"
+      );
+
+      ledgerQueryButton.classList.toggle(
+        "is-indeterminate",
+        ledgerBusy &&
+          done <=
+            0
+      );
+
+      if (label) {
+        label.textContent =
+          ledgerBusy
+            ? total > 0 &&
+              done > 0
+              ? `查询中 ${done}/${total}`
+              : "查询中…"
+            : ledgerState &&
+                ledgerState.kind ===
+                  "ready"
+              ? "重新查询结账统计"
+              : "查询结账统计";
+      }
+    }
+
+    async function runLedgerQuery() {
+      if (ledgerBusy) {
+        return;
+      }
+
+      ledgerBusy =
+        true;
+
+      ledgerProgress = {
+        done:
+          0,
+        total:
+          LEDGER_PERIODS.length *
+          LEDGER_BRANCHES.length
+      };
+
+      ledgerState = {
+        kind:
+          "querying"
+      };
+
+      renderLedger();
+      updateLedgerButton();
+
+      try {
+        const onRetry =
+          createRetryHandler(
+            setStatus
+          );
+
+        const snapshot =
+          await withFlyTokenRetry(
+            token =>
+              fetchLedgerSnapshot(
+                token,
+                {
+                  onRetry,
+
+                  onProgress: (
+                    periodLabel,
+                    branch
+                  ) => {
+                    ledgerProgress = {
+                      done:
+                        Math.min(
+                          ledgerProgress.done +
+                            1,
+                          ledgerProgress.total
+                        ),
+                      total:
+                        ledgerProgress.total
+                    };
+
+                    updateLedgerButton();
+
+                    if (
+                      activeModule !==
+                      "ledger"
+                    ) {
+                      return;
+                    }
+
+                    setStatus(
+                      `正在查询结账统计：${periodLabel} · ${branch.name}（${branch.code}）...`
+                    );
+                  }
+                }
+              ),
+            setStatus
+          );
+
+        ledgerState = {
+          kind:
+            "ready",
+          ranges:
+            snapshot.ranges,
+          data:
+            snapshot.data
+        };
+      } catch (error) {
+        console.error(
+          "[结账统计-查询]",
+          error
+        );
+
+        ledgerState = {
+          kind:
+            "error",
+          message:
+            error?.message ||
+            String(error)
+        };
+
+        setStatus(
+          error?.message ||
+            String(error),
+          "error"
+        );
+      } finally {
+        ledgerBusy =
+          false;
+
+        ledgerProgress = {
+          done:
+            0,
+          total:
+            0
+        };
+
+        renderLedger();
+        updateLedgerButton();
+      }
+    }
+
+    function setActiveModule(
+      moduleKey,
+      { silent = false } = {}
+    ) {
+      activeModule =
+        moduleKey === "ledger"
+          ? "ledger"
+          : "export";
+
+      moduleSwitch?.classList.toggle(
+        "is-ledger",
+        activeModule === "ledger"
+      );
+
+      moduleButtons.forEach(
+        button => {
+          const active =
+            cleanText(
+              button.dataset.module
+            ) === activeModule;
+
+          button.classList.toggle(
+            "is-active",
+            active
+          );
+
+          button.setAttribute(
+            "aria-selected",
+            active
+              ? "true"
+              : "false"
+          );
+        }
+      );
+
+      if (exportView) {
+        exportView.hidden =
+          activeModule !== "export";
+      }
+
+      if (ledgerView) {
+        ledgerView.hidden =
+          activeModule !== "ledger";
+      }
+
+      /*
+       * 结账统计模块自带结果卡片与复制按钮，底部状态条只服务报表导出，
+       * 这里直接收起，避免出现多余的一行提示。
+       */
+      if (status) {
+        status.style.display =
+          activeModule ===
+          "ledger"
+            ? "none"
+            : "";
+      }
+
+      if (
+        activeModule ===
+        "ledger"
+      ) {
+        renderLedger();
+        updateLedgerButton();
+
+        if (!silent) {
+          setStatus(
+            ledgerState
+              ? "结账统计：当天 + 本月 · X1 宝龙 / X7 玫瑰园。"
+              : "结账统计固定统计当天与本月，只查 X1 宝龙 / X7 玫瑰园。"
+          );
+        }
+
+        return;
+      }
+
+      if (!silent) {
+        setStatus(
+          "勾选常用报表后可批量查询，也可单独查询任意一张。"
+        );
+      }
     }
 
     function getSelectedReportKeys() {
@@ -7499,6 +10860,80 @@
       }
     );
 
+    moduleButtons.forEach(
+      button => {
+        button.addEventListener(
+          "click",
+          () => {
+            setActiveModule(
+              cleanText(
+                button.dataset
+                  .module
+              )
+            );
+          }
+        );
+
+        button.addEventListener(
+          "keydown",
+          event => {
+            if (
+              event.key !==
+                "ArrowLeft" &&
+              event.key !==
+                "ArrowRight"
+            ) {
+              return;
+            }
+
+            event.preventDefault();
+
+            const nextModule =
+              activeModule ===
+              "export"
+                ? "ledger"
+                : "export";
+
+            setActiveModule(
+              nextModule
+            );
+
+            moduleButtons
+              .find(
+                item =>
+                  cleanText(
+                    item.dataset
+                      .module
+                  ) ===
+                  nextModule
+              )
+              ?.focus();
+          }
+        );
+      }
+    );
+
+    ledgerQueryButton?.addEventListener(
+      "click",
+      () => {
+        void runLedgerQuery();
+      }
+    );
+
+    ledgerCopyTextButton?.addEventListener(
+      "click",
+      () => {
+        void handleLedgerTextCopy();
+      }
+    );
+
+    ledgerCopyImageButton?.addEventListener(
+      "click",
+      () => {
+        void handleLedgerImageCopy();
+      }
+    );
+
     [
       startInput,
       endInput
@@ -7560,28 +10995,6 @@
     );
 
     closeButton.addEventListener(
-      "mouseenter",
-      () => {
-        closeButton.style.background =
-          "#e3eaf2";
-
-        closeButton.style.color =
-          "#4f6074";
-      }
-    );
-
-    closeButton.addEventListener(
-      "mouseleave",
-      () => {
-        closeButton.style.background =
-          "#edf2f7";
-
-        closeButton.style.color =
-          "#738196";
-      }
-    );
-
-    closeButton.addEventListener(
       "click",
       () => {
         setPanelVisible(
@@ -7609,6 +11022,8 @@
     );
 
     renderResults();
+    renderLedger();
+    updateLedgerButton();
 
     setStatus(
       "勾选常用报表后可批量查询，也可单独查询任意一张。"
