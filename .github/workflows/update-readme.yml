@@ -1214,6 +1214,44 @@ jobs:
                           </div>
                         </div>
                       </article>
+
+                      <article class="script-card"
+                               data-folder="工具"
+                               data-search="体检套餐 套餐制作 体检项目 组合套餐 报价 价目表 美年 导出 Excel 打印 销售 工具">
+                        <div class="script-card-head">
+                          <div class="script-title-wrap">
+                            <h3>体检套餐制作工具</h3>
+                          </div>
+                          <span class="script-version">网页</span>
+                        </div>
+
+                        <p class="script-description">
+                          从美年价目表挑项目组成套餐，按男 / 女未婚 / 女已婚核算原价与优惠价，
+                          一键导出可直接打印的 Excel 矩阵表。支持导出价目表（.xlsx）与保存离线副本；
+                          打开网址即最新版，套餐保存在你自己的浏览器里。
+                        </p>
+
+                        <div class="script-card-foot">
+                          <div class="script-meta">
+                            <span>纯前端 · 电脑使用</span>
+                          </div>
+
+                          <div class="script-actions">
+                            <a class="button button-primary"
+                               href="/assets/tools/tijian-taocan/"
+                               target="_blank"
+                               rel="noopener noreferrer">
+                              打开工具
+                            </a>
+                            <a class="button button-secondary"
+                               href="{h(GITHUB_REPO_URL)}/blob/main/site-assets/tools/tijian-taocan/index.html"
+                               target="_blank"
+                               rel="noopener noreferrer">
+                              查看源码
+                            </a>
+                          </div>
+                        </div>
+                      </article>
                     </div>
                   </section>
                   """
